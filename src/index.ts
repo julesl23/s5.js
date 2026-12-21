@@ -13,6 +13,8 @@ export {
   isS5BlobNotFoundError,
   S5StorageServicesUnavailableError,
   isS5StorageServicesUnavailableError,
+  S5AbortError,
+  isS5AbortError,
 } from './identity/errors.js';
 export { isS5PathNotFoundError } from './fs/errors.js';
 export type { StorageServicesStatus, StorageServicesState, StorageServicesOptions, BlobMissCacheOptions } from './identity/api.js';

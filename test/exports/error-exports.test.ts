@@ -1,0 +1,51 @@
+import { describe, test, expect } from "vitest";
+import * as full from "../../src/index.js";
+import * as core from "../../src/exports/core.js";
+import * as advanced from "../../src/exports/advanced.js";
+
+/**
+ * Every typed error documented in docs/API.md must be importable, with its guard, from every
+ * entry point that can raise it. beta.57 first documented `S5AbortError` without exporting it.
+ */
+const ERRORS = [
+  "S5PortalError",
+  "S5BlobUnavailableError",
+  "S5BlobNotFoundError",
+  "S5StorageServicesUnavailableError",
+  "S5AbortError",
+  "S5DirectoryLoadError",
+  "S5RegistryUnavailableError",
+];
+
+const ENTRY_POINTS: Array<[string, Record<string, unknown>]> = [
+  ["@julesl23/s5js", full],
+  ["@julesl23/s5js/core", core],
+  ["@julesl23/s5js/advanced", advanced],
+];
+
+describe("public error exports", () => {
+  for (const [name, entry] of ENTRY_POINTS) {
+    test(`${name} exports every documented error and its guard`, () => {
+      const missing = [...ERRORS.flatMap((e) => [e, `is${e}`]), "isS5PathNotFoundError"].filter(
+        (e) => typeof entry[e] !== "function"
+      );
+      expect(missing).toEqual([]);
+    });
+  }
+
+  test("an abort is recognised by the exported class and guard from every entry point", async () => {
+    const controller = new AbortController();
+    const reason = new Error("signed out");
+    controller.abort(reason);
+    const error: any = await full.S5.create({ initialPeers: [], signal: controller.signal }).catch((e) => e);
+
+    for (const [, entry] of ENTRY_POINTS) {
+      expect(error).toBeInstanceOf(entry.S5AbortError as any);
+      expect((entry.isS5AbortError as any)(error)).toBe(true);
+      expect((entry.isS5AbortError as any)(new Error("other"))).toBe(false);
+    }
+    expect(error.code).toBe("S5_ABORTED");
+    expect(error.name).toBe("AbortError");
+    expect(error.cause).toBe(reason);
+  });
+});
