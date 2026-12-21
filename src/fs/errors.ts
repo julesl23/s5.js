@@ -9,6 +9,9 @@
  *   `Directory "…" does not exist`, or `undefined` from `get`/`getMetadata` for a
  *   name the parent does not hold. A root with no registry entry (a new identity)
  *   is also absent — when a peer was asked and none had it.
+ * - Dangling (beta.57) → `S5DirectoryLoadError` with `retryable === false` and
+ *   `reason: 'blob-not-found'`: every configured portal answered its authoritative
+ *   "not stored here" for the blob. Repair it (`repairDirectory`) or re-upload; do not retry.
  * - Unavailable → `S5DirectoryLoadError` with `retryable === true`, and a `reason`:
  *   - `'blob-unavailable'`: the registry entry exists but the blob 404s / fails
  *     to download;
@@ -27,10 +30,17 @@
  *   `S5DirectoryLoadError` with `retryable === false`. Retrying cannot fix this;
  *   it needs an explicit, opt-in repair (see `FS5.ensureIdentityInitialized`).
  */
+import { isS5BlobNotFoundError, isS5BlobUnavailableError } from "../identity/errors.js";
+import type { PortalAttempt } from "../identity/errors.js";
+
 export type S5DirectoryLoadReason =
   | "blob-unavailable"
+  | "blob-not-found"
   | "registry-unavailable"
   | "entry-unavailable";
+
+/** One source's outcome when fetching a blob (`portal` is a host, or `"p2p"`). */
+export type S5BlobAttempt = PortalAttempt;
 
 export class S5DirectoryLoadError extends Error {
   /**
@@ -68,11 +78,22 @@ export class S5DirectoryLoadError extends Error {
   readonly publicKey?: string;
 
   /**
-   * Why the directory is unavailable (retryable errors only; see the contract above).
-   * `repairDirectory` acts only on `'blob-unavailable'` — rebuilding a directory because
-   * its *registry* could not be reached would replace a healthy directory.
+   * Why the directory cannot be loaded. All reasons are retryable except `'blob-not-found'`:
+   * every configured portal answered its authoritative "not stored here" for the directory's
+   * blob — a dangling entry, to be repaired or re-uploaded rather than retried (beta.57).
+   * `repairDirectory` acts on `'blob-unavailable'` and `'blob-not-found'` only — rebuilding a
+   * directory because its *registry* could not be reached would replace a healthy directory.
    */
   readonly reason?: S5DirectoryLoadReason;
+
+  /** The blob's CID as asked of the portals (blob failures only). */
+  readonly cid?: string;
+
+  /** Every source tried for the blob and its outcome (blob failures only; plain data). */
+  readonly attempts?: S5BlobAttempt[];
+
+  /** When retrying could help, in ms (blob failures only). */
+  readonly retryAfterMs?: number;
 
   constructor(
     message: string,
@@ -82,6 +103,9 @@ export class S5DirectoryLoadError extends Error {
       path?: string;
       publicKey?: string;
       reason?: S5DirectoryLoadReason;
+      cid?: string;
+      attempts?: S5BlobAttempt[];
+      retryAfterMs?: number;
     }
   ) {
     super(message);
@@ -90,6 +114,11 @@ export class S5DirectoryLoadError extends Error {
     if (opts.path !== undefined) this.path = opts.path;
     if (opts.publicKey !== undefined) this.publicKey = opts.publicKey;
     if (opts.reason !== undefined) this.reason = opts.reason;
+    if (opts.cid !== undefined) this.cid = opts.cid;
+    // Copied as plain data: `cause` is flattened to a string (structured-clone safety), so the
+    // blob error's details would otherwise never reach fs.get/put/list callers.
+    if (opts.attempts !== undefined) this.attempts = opts.attempts.map((a) => ({ ...a }));
+    if (opts.retryAfterMs !== undefined) this.retryAfterMs = opts.retryAfterMs;
     if (opts.cause !== undefined) {
       // Preserve a short description of the underlying cause WITHOUT holding a
       // reference to the original Error object: a nested Error in `cause` is a
@@ -127,6 +156,8 @@ export function as404DirLoadError(
   attribution?: { path?: string; publicKey?: string }
 ): unknown {
   if (isS5DirectoryLoadError(error)) return error; // already typed
+  const typed = blobFailureToDirLoadError(error, context, attribution);
+  if (typed) return typed;
   const msg = ((error as { message?: unknown })?.message?.toString() || "").toLowerCase();
   const status = (error as { status?: unknown })?.status;
   if (msg.includes("404") || msg.includes("not found") || status === 404) {
@@ -175,3 +206,58 @@ export type RepairResult =
       /** Names re-linked into the rebuilt directory (root repair only). */
       relinked?: string[];
     };
+
+/**
+ * Map a typed blob failure from the identity API (`S5BlobUnavailableError` /
+ * `S5BlobNotFoundError`) to the directory-load contract; `undefined` for anything else.
+ * Classification is by TYPE: those errors deliberately avoid the words "not found" (beta.57).
+ */
+export function blobFailureToDirLoadError(
+  error: unknown,
+  context = "directory blob",
+  attribution?: { path?: string; publicKey?: string }
+): S5DirectoryLoadError | undefined {
+  const e = error as { cid?: string; attempts?: S5BlobAttempt[]; retryAfterMs?: number };
+  if (isS5BlobNotFoundError(error)) {
+    return new S5DirectoryLoadError(
+      `${context} is not stored on any configured portal (authoritative answer); the entry is ` +
+        `dangling — repair it or upload the content again. Retrying will not help.`,
+      { retryable: false, reason: "blob-not-found", cause: error, cid: e.cid, attempts: e.attempts, ...attribution }
+    );
+  }
+  if (isS5BlobUnavailableError(error)) {
+    return new S5DirectoryLoadError(
+      `${context} is temporarily unavailable (no source delivered it) — retry later. ` +
+        `Refusing to treat it as empty (that would drop data).`,
+      {
+        retryable: true,
+        reason: "blob-unavailable",
+        cause: error,
+        cid: e.cid,
+        attempts: e.attempts,
+        retryAfterMs: e.retryAfterMs,
+        ...attribution,
+      }
+    );
+  }
+  return undefined;
+}
+
+/**
+ * Must this load error reach the caller rather than be skipped? Retryable ones (the tree was
+ * only partly read) and a dangling directory (`'blob-not-found'` — visible and fixable, never
+ * silently dropped from a walk, copy or delete).
+ */
+export function surfacesLoadError(e: unknown): e is S5DirectoryLoadError {
+  return isS5DirectoryLoadError(e) && (e.retryable || e.reason === "blob-not-found");
+}
+
+/**
+ * Certain absence, typed (beta.57): `Directory "…" does not exist` (a parent that does not link
+ * the child) and `Path not found: …` (`FS5Advanced.pathToCID`). Their messages are kept
+ * byte-for-byte (callers parse them); this guard is the stable alternative — `code`
+ * `'S5_PATH_NOT_FOUND'`. With `{ fresh: true }` reads it is certain for same-origin tabs.
+ */
+export function isS5PathNotFoundError(e: unknown): boolean {
+  return typeof e === "object" && e !== null && (e as { code?: unknown }).code === "S5_PATH_NOT_FOUND";
+}

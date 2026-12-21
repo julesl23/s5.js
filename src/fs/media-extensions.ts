@@ -107,7 +107,7 @@ export class FS5MediaExtensions {
       // and reuse the cached thumbnail, instead of redundantly re-downloading the
       // full source image and regenerating/overwriting a thumbnail that is merely
       // propagating. A genuinely-absent thumbnail returns undefined (no throw).
-      if (isS5DirectoryLoadError(error) && (error as any).retryable) {
+      if ((isS5DirectoryLoadError(error) && (error as any).retryable)) {
         throw error;
       }
       // Thumbnail directory might not exist yet, which is fine

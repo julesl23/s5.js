@@ -20,6 +20,9 @@ interface CachedEntry {
 // Cache TTL: 60 seconds - entries are considered fresh within this window
 const CACHE_TTL_MS = 60000;
 
+/** Longest first-access wait for a P2P answer when there is no local entry. */
+const FIRST_ACCESS_WAIT_MS = 2500;
+
 /** The higher revision wins; a tie keeps `a` (this tab's own entry). */
 function newer(a: RegistryEntry, b: RegistryEntry | undefined): RegistryEntry {
     return b !== undefined && b.revision > a.revision ? b : a;
@@ -239,7 +242,10 @@ export class S5RegistryService {
             if ((await this.getFromDB(pk)) === undefined) {
                 // No local entry, wait for P2P response
                 debug.registry(` get() no local entry, waiting for P2P...`);
-                for (let i = 0; i < 500; i++) {
+                // Bounded by the CLOCK as well as the tick count: in a background browser tab
+                // timers are clamped to ~1 s, and 500 ticks became ~500 s on the init path.
+                const deadline = Date.now() + FIRST_ACCESS_WAIT_MS;
+                for (let i = 0; i < 500 && Date.now() < deadline; i++) {
                     await this.delay(5);
                     if (await this.getFromDB(pk)) break;
                 }

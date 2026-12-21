@@ -9,6 +9,20 @@ export { FS5 } from '../fs/fs5.js';
 export { S5DirectoryLoadError, isS5DirectoryLoadError } from '../fs/errors.js';
 export type { S5DirectoryLoadReason } from '../fs/errors.js';
 export { S5RegistryUnavailableError, isS5RegistryUnavailableError } from '../node/errors.js';
+export {
+  S5PortalError,
+  isS5PortalError,
+  S5BlobUnavailableError,
+  isS5BlobUnavailableError,
+  S5BlobNotFoundError,
+  isS5BlobNotFoundError,
+  S5StorageServicesUnavailableError,
+  isS5StorageServicesUnavailableError,
+} from '../identity/errors.js';
+export { isS5PathNotFoundError } from '../fs/errors.js';
+export type { StorageServicesStatus, StorageServicesState, StorageServicesOptions, BlobMissCacheOptions } from '../identity/api.js';
+export type { PortalAttempt, PortalOperation, PortalErrorReason } from '../identity/errors.js';
+export type { PortalRetryOptions } from '../identity/portal-policy.js';
 export type { RepairResult } from '../fs/errors.js';
 export { S5UserIdentity } from '../identity/identity.js';
 export { S5Node } from '../node/node.js';

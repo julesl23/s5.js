@@ -1447,6 +1447,74 @@ decide from a cached directory. `delete()` of something under a missing director
 returns `false` **without writing** (it used to create the missing parents), and a directory
 delete judges emptiness fresh — and treats a sharded directory as non-empty.
 
+### Portal load protection (beta.57)
+
+Every portal request is load-aware. A busy portal (`429`/`503`, or two network failures in a row — in a browser an
+overloaded portal's `503` usually arrives as a CORS-masked network error) is **not retried in the same call** and enters
+a **cool-down** (its `Retry-After`, else 2 s doubling to 60 s, reset by a success) during which no request is sent to
+it for that operation (a `429` blocks the whole host). Transient failures are retried once after a jittered back-off;
+rejected requests (other 4xx) are not retried. Tune with `S5.create({ portalRetry })`.
+
+Typed errors (all have `code`, `retryable`, a guard, and messages without "not found" / "does not exist"):
+
+| Error | `code` | When |
+| --- | --- | --- |
+| `S5PortalError` | `S5_PORTAL_ERROR` | an upload / login / register failed: `reason` `busy` \| `transient` \| `rejected` \| `integrity`, `status`, `portal`, `retryAfterMs`, `attempts`, `responseText` (data, never in the message). Upload messages start `Failed to upload blob`; login/register messages start `HTTP <status>:`. |
+| `S5BlobUnavailableError` | `S5_BLOB_UNAVAILABLE` | no source delivered a blob (retryable; `attempts`, `retryAfterMs`, `cid`, `cached`) |
+| `S5BlobNotFoundError` | `S5_BLOB_NOT_FOUND` | every portal asked answered its authoritative "not stored here" (`404` + `X-S5-Blob-Status: not-found`) — not retryable; per portal and not cached by it (the blob appears if uploaded later) |
+| `S5StorageServicesUnavailableError` | `S5_STORAGE_SERVICES_UNAVAILABLE` | the portal-account record cannot be read; account writes are refused |
+| `S5AbortError` | `S5_ABORTED` | the caller's `AbortSignal` fired: `name: 'AbortError'`, `cause` = the signal's reason; reads `retryable: true`, writes `outcome: 'unknown'` |
+
+Through FS5, blob failures surface as `S5DirectoryLoadError` with `reason: 'blob-unavailable'` (retryable) or
+**`'blob-not-found'`** (the one non-retryable reason: a dangling entry — `repairDirectory` acts on it), carrying `cid`,
+`attempts` and `retryAfterMs`. Walkers and batch operations surface a dangling directory instead of skipping it.
+
+**Missed blobs are remembered** per hash (in memory): 120 s when every portal said "not stored", 30 s otherwise, until the
+cool-down ends when the portal was busy — a repeated read sends no request (`S5.create({ blobMissCache })` to tune).
+Your own upload of the hash clears it.
+
+#### The portal-account record and degraded mode
+
+The account record ("storage services") lists your portal accounts. When it **exists but cannot be read** (blob
+unavailable, no peer to ask, the portal too busy to log in), the instance starts **degraded** instead of reading
+"no accounts":
+
+- `s5.storageServicesStatus` → `{ state: 'unavailable', error }`; `s5.onStorageServicesStatusChange(cb)` fires on entering
+  and leaving the state; one console line each way, none per retry.
+- **Refused** with `S5StorageServicesUnavailableError` (retryable): `registerOnNewPortal`, `storePortalCredentials`,
+  and every upload when no portal is configured — so `fs.put` / `createDirectory` / `delete` / an
+  `ensureIdentityInitialized` that must create fail **before any registry write**. A portal set with `setPortalAuth`
+  keeps uploading. **Reads are unaffected** (a failed read still throws, never "absent").
+- A background reload retries with exponential back-off and jitter, honouring `Retry-After`, at most 5 minutes apart,
+  until loaded or `s5.close()`. `await s5.reloadStorageServices()` joins an attempt in flight.
+- `S5.create({ storageServices: { strict: true } })` rejects at start-up instead.
+- `S5.create({ portalHints: ['https://…'] })` lets the record be read through a portal (unauthenticated) when P2P has no
+  location for it yet; the URL given to `registerOnNewPortal` / `storePortalCredentials` is used the same way.
+- `await s5.repairStorageServices()` — escape hatch for a record whose blob is genuinely gone: writes an **empty** record
+  only when every portal answered "not stored" (`{ repaired: false, reason: 'unconfirmed' }` otherwise, writing nothing).
+  Lossy; needs an upload-capable portal (`setPortalAuth`); never automatic.
+
+`registerOnNewPortal` never registers twice: it refuses when the record already holds an account for the host (even if its
+login failed this session — `User already has an account on this service!`, now also `code: 'S5_PORTAL_ACCOUNT_EXISTS'`),
+and a new account is persisted (encrypted, per identity) as *pending* **before** the register request is sent, so a
+retry after a failure or an abort resumes it (login with the same seed) instead of creating another.
+
+#### Cancellation (`AbortSignal`)
+
+`{ signal }` is accepted by `uploadBlob`, `downloadBlobAsBytes`, `downloadByCID`, `S5.create`,
+`recoverIdentityFromSeedPhrase`, `registerOnNewPortal`, `storePortalCredentials` and `reloadStorageServices`. It stops the
+in-flight request itself; one signal per call — an abort never cancels another caller's shared work. An aborted
+`S5.create` / `recoverIdentityFromSeedPhrase` leaves nothing behind (no stored identity, no background work, sockets
+closed). The portal keeps working on an abandoned request, so an abort counts toward the portal's back-off. Not yet on
+FS5 `get` / `put` / `list`.
+
+`s5.close()` stops background work, closes the peer sockets and refuses further account calls.
+
+### Typed certain absence
+
+`Directory "…" does not exist` and `Path not found: …` keep their exact text and carry `code: 'S5_PATH_NOT_FOUND'`;
+use `isS5PathNotFoundError(e)` instead of parsing the message.
+
 ### repairDirectory(path)
 
 The escape hatch for a blob that is **genuinely gone** — a storage-backend outage during
@@ -2642,9 +2710,9 @@ async readFromPublicDirectory(
 - `remotePubKey` — 32-byte Ed25519 public key (from `getPublicDirectoryKey`)
 - `subpath` — Path within the remote directory (e.g., `"config/brand.json"`)
 
-**Returns:** Raw file bytes as `Uint8Array`, or `undefined` if not found, path is invalid, or file is encrypted.
+**Returns:** Raw file bytes as `Uint8Array`, or `undefined` if the directory does not hold the file, the path is invalid, or the file is encrypted.
 
-**Throws:** If `remotePubKey` is not exactly 32 bytes.
+**Throws:** If `remotePubKey` is not exactly 32 bytes. **Since beta.57**, when the directory *does* hold the file but its content cannot be fetched: `S5DirectoryLoadError` — `reason: 'blob-unavailable'` (`retryable: true`, with `attempts` and `retryAfterMs`) or `reason: 'blob-not-found'` (`retryable: false`; every portal answered its authoritative "not stored"). It used to return `undefined` for both, so a missing blob read like an absent file.
 
 ```typescript
 // Viewer: read from operator's public directory
@@ -2694,7 +2762,9 @@ if (followPk) {
 | Scenario | Result |
 |----------|--------|
 | File found | `Uint8Array` (raw bytes) |
-| File not found | `undefined` |
+| File not in the directory | `undefined` |
+| File in the directory, content blob unavailable | throws `S5DirectoryLoadError` `'blob-unavailable'` (retryable) — **beta.57** |
+| File in the directory, every portal says "not stored" | throws `S5DirectoryLoadError` `'blob-not-found'` (not retryable) — **beta.57** |
 | Directory segment missing | `undefined` |
 | No registry entry for key | `undefined` |
 | Encrypted file | `undefined` (viewer cannot decrypt) |

@@ -5,6 +5,18 @@ import { BlobIdentifier } from "../identifier/blob.js";
 import { createRegistryEntry } from "../registry/entry.js";
 import { deriveHashInt, deriveHashString } from "../util/derive_hash.js";
 import { dbg, dbgError } from "../util/debug.js";
+import { isS5RegistryUnavailableError } from "../node/errors.js";
+import { S5HiddenDataUnavailableError, isS5BlobNotFoundError } from "./errors.js";
+
+/** Options for a hidden-DB read. */
+export interface HiddenReadOptions {
+    /** Skip client caches and ask the network now (repairs). */
+    bypassCache?: boolean;
+    /** Re-reads of an empty registry answer before concluding "absent" (default 2). */
+    absenceConfirmations?: number;
+    /** Delay unit between those re-reads (default 150 ms; n-th waits n × this). */
+    absenceConfirmDelayMs?: number;
+}
 
 interface HiddenRawDataResponse {
     data?: Uint8Array;
@@ -30,7 +42,8 @@ abstract class HiddenDBProvider {
     ): Promise<void>;
 
     abstract getRawData(
-        path: string
+        path: string,
+        opts?: HiddenReadOptions,
     ): Promise<HiddenRawDataResponse>;
 
     abstract setJSON(
@@ -40,7 +53,8 @@ abstract class HiddenDBProvider {
     ): Promise<void>;
 
     abstract getJSON(
-        path: string
+        path: string,
+        opts?: HiddenReadOptions,
     ): Promise<HiddenJSONResponse>;
 }
 
@@ -55,12 +69,13 @@ export class TrustedHiddenDBProvider extends HiddenDBProvider {
         this.api = api;
     }
 
-    async getRawData(path: string): Promise<HiddenRawDataResponse> {
+    async getRawData(path: string, opts?: HiddenReadOptions): Promise<HiddenRawDataResponse> {
         dbg('HIDDEN_DB', 'getRawData', 'ENTER', { path });
         const pathKey = this.derivePathKeyForPath(path);
 
         const res = await this.getHiddenRawDataImplementation(
             pathKey,
+            opts,
         );
         dbg('HIDDEN_DB', 'getRawData', 'Got result', {
             hasData: !!res.data,
@@ -127,9 +142,9 @@ export class TrustedHiddenDBProvider extends HiddenDBProvider {
         );
     }
 
-    async getJSON(path: string): Promise<HiddenJSONResponse> {
+    async getJSON(path: string, opts?: HiddenReadOptions): Promise<HiddenJSONResponse> {
         dbg('HIDDEN_DB', 'getJSON', 'ENTER', { path });
-        const res = await this.getRawData(path);
+        const res = await this.getRawData(path, opts);
 
         if (!res.data) {
             dbg('HIDDEN_DB', 'getJSON', 'No data found', { revision: res.revision });
@@ -207,8 +222,20 @@ export class TrustedHiddenDBProvider extends HiddenDBProvider {
         return cid;
     }
 
+    /**
+     * Read one hidden-DB record. Three outcomes (beta.57):
+     * - data;
+     * - `{ revision: -1 }` — **absent**: no registry entry, a peer was asked, and the empty answer
+     *   held through `absenceConfirmations` re-reads (the protocol has no negative reply, so one
+     *   silent answer is not proof);
+     * - throws `S5HiddenDataUnavailableError` — **unavailable**: no peer could be asked, or the
+     *   entry exists but its blob could not be fetched. This used to return the revision without
+     *   data, which callers read as "no accounts" — registering a new portal account and
+     *   overwriting the real record.
+     */
     async getHiddenRawDataImplementation(
         pathKey: Uint8Array,
+        opts?: HiddenReadOptions,
     ): Promise<HiddenRawDataResponse> {
         dbg('HIDDEN_DB', 'getHiddenRawDataImpl', 'ENTER');
 
@@ -225,36 +252,47 @@ export class TrustedHiddenDBProvider extends HiddenDBProvider {
         const keyPair = await this.api.crypto.newKeyPairEd25519(writeKey);
 
         dbg('REGISTRY', 'getHiddenRawDataImpl', 'Fetching registry entry...', { publicKey: keyPair.publicKey });
-        const sre = await this.api.registryGet(keyPair.publicKey);
+        const readEntry = async () => {
+            try {
+                return await this.api.registryGet(keyPair.publicKey, { requireAnswer: true });
+            } catch (e) {
+                if (isS5RegistryUnavailableError(e)) {
+                    throw new S5HiddenDataUnavailableError({ revision: undefined, cause: e });
+                }
+                throw e;
+            }
+        };
+        let sre = await readEntry();
+        const confirmations = opts?.absenceConfirmations ?? 2;
+        const confirmDelay = opts?.absenceConfirmDelayMs ?? 150;
+        for (let n = 1; sre === undefined && n <= confirmations; n++) {
+            await new Promise(r => setTimeout(r, confirmDelay * n));
+            sre = await readEntry();
+        }
         if (sre === undefined) {
-            dbg('HIDDEN_DB', 'getHiddenRawDataImpl', 'No registry entry found - returning revision -1');
+            dbg('HIDDEN_DB', 'getHiddenRawDataImpl', 'No registry entry (confirmed) - absent');
             return { revision: -1 };
         }
         dbg('REGISTRY', 'getHiddenRawDataImpl', 'Got registry entry', { revision: sre.revision });
 
-        const hash = sre!.data.subarray(0, 33);
+        // A copy: the download path rewrites the multihash byte in place.
+        const hash = sre.data.slice(0, 33);
 
-        // Handle 404/not found errors when blob doesn't exist
         let bytes: Uint8Array;
         try {
             dbg('DOWNLOAD', 'getHiddenRawDataImpl', 'Downloading blob...', { hash });
-            bytes = await this.api.downloadBlobAsBytes(hash);
+            bytes = await this.api.downloadBlobAsBytes(hash, opts?.bypassCache ? { bypassCache: true } : undefined);
             dbg('DOWNLOAD', 'getHiddenRawDataImpl', 'Download complete', { byteLength: bytes.length });
         } catch (error: any) {
-            // Registry entry exists but blob is gone/unreachable - return existing revision
-            // This ensures next write uses (revision + 1) instead of starting from 1
-            const message = error?.message?.toLowerCase() || '';
+            // The record EXISTS (it has a registry entry) but cannot be read right now. Never
+            // report that as "no data": callers would treat the record as empty and overwrite it.
             dbgError('DOWNLOAD', 'getHiddenRawDataImpl', 'Download failed', error);
-
-            if (message.includes('404') ||
-                message.includes('not found') ||
-                error?.status === 404) {
-                dbg('HIDDEN_DB', 'getHiddenRawDataImpl', '404 detected - returning existing revision', {
-                    revision: sre!.revision
-                });
-                return { revision: sre!.revision };
-            }
-            throw error;
+            throw new S5HiddenDataUnavailableError({
+                revision: sre.revision,
+                cause: error,
+                notFound: isS5BlobNotFoundError(error),
+                retryAfterMs: error?.retryAfterMs,
+            });
         }
 
         dbg('HIDDEN_DB', 'getHiddenRawDataImpl', 'Decrypting...');
@@ -266,12 +304,12 @@ export class TrustedHiddenDBProvider extends HiddenDBProvider {
 
         dbg('HIDDEN_DB', 'getHiddenRawDataImpl', 'SUCCESS', {
             dataLength: plaintext.length,
-            revision: sre!.revision
+            revision: sre.revision
         });
         return {
             data: plaintext,
             cid: new BlobIdentifier(hash, 0),
-            revision: sre!.revision,
+            revision: sre.revision,
         };
     }
 

@@ -8,10 +8,24 @@ import { areArraysEqual } from "../util/arrays.js";
 import { base64UrlNoPaddingEncode } from "../util/base64.js";
 import { debug } from "../util/debug.js";
 import { abortable } from "../util/abortable.js";
+import { abortableSleep, linkAbort, throwIfAborted } from "../util/abort.js";
 import { P2P } from "./p2p.js";
 import { S5RegistryService } from "./registry.js";
 
 type OpenKeyValueStoreFunction = (name: string) => Promise<KeyValueStore>;
+
+/** Options for `S5Node.downloadBlobAsBytes` (the positional form is still accepted). */
+export interface NodeDownloadOptions {
+    /** Discovery budget (default 10000 ms). */
+    timeoutMs?: number;
+    headersTimeoutMs?: number;
+    bodyTimeoutMs?: number;
+    exhaustedGraceMs?: number;
+    /** Accepted for interface compatibility; a bare node has no client-side cache. */
+    bypassCache?: boolean;
+    /** Caller cancellation: stops the discovery wait and any in-flight request (`S5AbortError`). */
+    signal?: AbortSignal;
+}
 
 export class S5Node implements S5APIInterface {
     readonly crypto: CryptoImplementation;
@@ -85,11 +99,27 @@ export class S5Node implements S5APIInterface {
      */
     async downloadBlobAsBytes(
         hash: Uint8Array,
-        timeoutMs: number = 10000,
+        timeoutOrOptions: number | NodeDownloadOptions = 10000,
         headersTimeoutMs: number = 3000,
         bodyTimeoutMs: number = 60000,
         exhaustedGraceMs: number = 1000
     ): Promise<Uint8Array> {
+        // Accept the options object `S5APIInterface` callers pass (beta.57) as well as the positional
+        // numbers: an object landing in a numeric budget made `Date.now() - start > {…}` always false
+        // — the budget never expired (the beta.55 infinite wait, back). A bare S5Node is FS5's api
+        // whenever there is no identity.
+        let timeoutMs: number;
+        let signal: AbortSignal | undefined;
+        if (typeof timeoutOrOptions === 'object' && timeoutOrOptions !== null) {
+            signal = timeoutOrOptions.signal;
+            timeoutMs = timeoutOrOptions.timeoutMs ?? 10000;
+            headersTimeoutMs = timeoutOrOptions.headersTimeoutMs ?? headersTimeoutMs;
+            bodyTimeoutMs = timeoutOrOptions.bodyTimeoutMs ?? bodyTimeoutMs;
+            exhaustedGraceMs = timeoutOrOptions.exhaustedGraceMs ?? exhaustedGraceMs;
+        } else {
+            timeoutMs = timeoutOrOptions;
+        }
+        throwIfAborted(signal, 'read');
         hash[0] = 0x1f;
         this.p2p.sendHashRequest(hash, [3, 5]);
         const hashStr = base64UrlNoPaddingEncode(hash);
@@ -107,6 +137,7 @@ export class S5Node implements S5APIInterface {
         let exhaustedSince: number | null = null;
 
         while (true) {
+            throwIfAborted(signal, 'read');
             // Check timeout
             if (Date.now() - startTime > timeoutMs) {
                 throw new Error(`Blob not found: ${lastError || 'timeout'} (hash: ${hashStr.slice(0, 16)}...)`);
@@ -124,7 +155,9 @@ export class S5Node implements S5APIInterface {
                     urlsAlreadyTried.add(url);
                     // One controller per attempt, driven by two timers: the headers timer is
                     // cleared the instant `fetch` resolves, then the body timer is armed.
+                    throwIfAborted(signal, 'read');
                     const controller = new AbortController();
+                    const unlink = linkAbort(signal, controller);
                     let headersTimer: ReturnType<typeof setTimeout> | undefined;
                     let bodyTimer: ReturnType<typeof setTimeout> | undefined;
                     try {
@@ -172,6 +205,7 @@ export class S5Node implements S5APIInterface {
                             }
                         }
                     } catch (e) {
+                        throwIfAborted(signal, 'read'); // the caller cancelled: stop, don't try the next location
                         // Record it: the thrown message below is a consumer's only diagnostic,
                         // and it must keep containing "not found" so the FS layer still types
                         // this as a retryable S5DirectoryLoadError.
@@ -180,6 +214,7 @@ export class S5Node implements S5APIInterface {
                     } finally {
                         clearTimeout(headersTimer);
                         clearTimeout(bodyTimer);
+                        unlink();
                     }
                 }
             }
@@ -206,7 +241,7 @@ export class S5Node implements S5APIInterface {
                 exhaustedSince = null;
             }
 
-            await new Promise(resolve => setTimeout(resolve, 10));
+            await abortableSleep(10, signal, 'read');
         }
     }
     registryGet(pk: Uint8Array, opts?: { requireAnswer?: boolean }): Promise<RegistryEntry | undefined> {

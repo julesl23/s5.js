@@ -73,7 +73,8 @@ export class FS5Advanced {
     const metadata = await this.fs5.getMetadata(path, { fresh });
 
     if (!metadata) {
-      throw new Error(`Path not found: ${path}`);
+      // Text kept byte-stable (callers parse it); `code` is the typed alternative (beta.57).
+      throw Object.assign(new Error(`Path not found: ${path}`), { code: 'S5_PATH_NOT_FOUND' });
     }
 
     // For files, extract CID from FileRef hash
@@ -123,7 +124,8 @@ export class FS5Advanced {
     const metadata = await this.fs5.getMetadata(path);
 
     if (!metadata) {
-      throw new Error(`Path not found: ${path}`);
+      // Text kept byte-stable (callers parse it); `code` is the typed alternative (beta.57).
+      throw Object.assign(new Error(`Path not found: ${path}`), { code: 'S5_PATH_NOT_FOUND' });
     }
 
     if (metadata.type !== 'file') {
@@ -333,7 +335,7 @@ export class FS5Advanced {
           // as "not found". Surface it so cidToPath/getByCID retry rather than
           // returning a false absent (which could cause a wrong re-upload / false
           // data-loss to the user).
-          if (isS5DirectoryLoadError(error) && (error as any).retryable) {
+          if ((isS5DirectoryLoadError(error) && (error as any).retryable)) {
             throw error;
           }
           // Skip entries that cause non-retryable errors (parse, etc.)
@@ -346,7 +348,7 @@ export class FS5Advanced {
       // A retryable load error means this directory is transiently unavailable,
       // not absent — never collapse it to "CID not found". Propagate so the
       // caller can retry.
-      if (isS5DirectoryLoadError(error) && (error as any).retryable) {
+      if ((isS5DirectoryLoadError(error) && (error as any).retryable)) {
         throw error;
       }
       // Directory genuinely doesn't exist / non-retryable read failure: return null.

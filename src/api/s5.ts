@@ -16,10 +16,12 @@ export interface S5APIInterface {
     /// Returns the Blob Identifier of the uploaded raw blob or file
     ///
     /// Does not have a file size limit and can handle large files efficiently
-    uploadBlob(blob: Blob): Promise<BlobIdentifier>;
+    /// `signal`: caller cancellation — stops the in-flight request (rejects with `S5AbortError`).
+    uploadBlob(blob: Blob, opts?: { signal?: AbortSignal }): Promise<BlobIdentifier>;
 
     /// Downloads a full file blob to memory, you should only use this if they are smaller than 1 MB
-    downloadBlobAsBytes(hash: Uint8Array): Promise<Uint8Array>;
+    /// `bypassCache`: skip any client-side cache (positive or negative) and ask the network now.
+    downloadBlobAsBytes(hash: Uint8Array, opts?: { bypassCache?: boolean; signal?: AbortSignal }): Promise<Uint8Array>;
 
     pinHash(hash: Uint8Array): Promise<void>;
     unpinHash(hash: Uint8Array): Promise<void>;

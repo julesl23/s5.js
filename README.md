@@ -198,7 +198,10 @@ if (data) {
   const catalogue = JSON.parse(new TextDecoder().decode(data));
 }
 
-// Returns undefined for missing files, encrypted files, or invalid keys
+// Returns undefined for files the directory does not hold, encrypted files, or invalid keys.
+// A file the directory DOES hold whose content cannot be fetched throws a typed
+// S5DirectoryLoadError (beta.57): retryable 'blob-unavailable', or 'blob-not-found' when every
+// portal answered authoritatively that it does not store it.
 const missing = await viewerFs.readFromPublicDirectory(pubKey, "nonexistent.txt");
 // missing === undefined
 

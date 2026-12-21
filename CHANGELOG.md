@@ -7,6 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Post-grant releases are summarised below. For exhaustive per-version notes (including production-hardening fixes across beta.2–beta.44), see [`docs/POST_GRANT_UPDATE.md`](docs/POST_GRANT_UPDATE.md).
 
+## [0.9.0-beta.57] - 2026-10-02
+
+Portal load protection, after the 2026-10-02 overload of `s5.platformlessai.ai` (reported by the Fabstir v2 UI developer;
+conditions from the S5 portal developer and the Platformless AI SDK developer). **Pin this version exactly** — a
+`^0.9.0-beta.56` range matches it.
+
+### Fixed
+
+- **Never register a portal account on a guess (data loss: 69 → 2,497 accounts).** An existing account record that
+  could not be read (blob unavailable, no peer to ask, P2P without a location after a restart) read as "no accounts", so
+  `registerOnNewPortal` registered a new account and saved a record holding only it — overwriting the real one. Also,
+  the duplicate check only looked at portals whose *login* had succeeded this session, so a 503 at login made a host
+  that has an account look account-less. Now an unreadable record starts the instance **degraded**: start-up succeeds,
+  account writes refuse with `S5StorageServicesUnavailableError`, and a background reload (back-off + jitter, `Retry-After`,
+  at most 5 min apart) brings it back. The duplicate check reads the record. A new registration is persisted (encrypted,
+  per identity) as *pending* before the request is sent, so a retry after a lost response, a failed save or an abort
+  completes it instead of registering again.
+- **Uploads back off.** They retried three times per portal back to back on any error, 503 included. Now a busy portal
+  (429/503, or two network failures in a row — a CORS-masked 503 in a browser) is not retried in that call and enters a
+  cool-down every later request honours without contacting it (`Retry-After`, else adaptive 2 s → 60 s); transient
+  failures get one jittered retry; rejected ones none. The thrown error is an `S5PortalError` with the status, portal,
+  reason and `retryAfterMs` (message still starts `Failed to upload blob`). The response body is now bounded too.
+- **Missing blobs are remembered.** Each miss cost a 10 s P2P wait plus a portal lookup, on every read. Misses are now
+  remembered per hash (120 s when every portal answered "not stored", 30 s otherwise, until the cool-down ends when busy);
+  the portal download fallback honours the cool-down; the error lists every source's outcome.
+- **The portal's authoritative "not stored" signal** (`404` + `X-S5-Blob-Status: not-found`) is recognised:
+  `S5BlobNotFoundError` (not retryable) when every portal asked gave it; anything else stays retryable. Through FS5 it is
+  `S5DirectoryLoadError` `reason: 'blob-not-found'` — a dangling entry, surfaced (not skipped) by the directory walker
+  (per-entry batch failures follow `onError`; CID search and thumbnails skip the dangling branch), and repairable with
+  `repairDirectory`.
+- **`readFromPublicDirectory` no longer reads a missing blob as an absent file:** it throws the typed error; a file the
+  directory does not hold still returns `undefined`.
+- **Portal login and register are bounded** (they could hang `S5.create()` forever) and typed (`S5PortalError`, status in
+  `HTTP <status>:`, the portal's text as `responseText` — it used to print a stream object). `signChallenge` throws an
+  `Error`, not a string.
+- An options object passed to `S5Node.downloadBlobAsBytes` no longer disables its time budget.
+- The registry's first-access wait is bounded by the clock (a throttled background tab made it ~500 s).
+
+### Added
+
+- `AbortSignal` (`{ signal }`) on `uploadBlob`, `downloadBlobAsBytes`, `downloadByCID`, `S5.create`,
+  `recoverIdentityFromSeedPhrase`, `registerOnNewPortal`, `storePortalCredentials`, `reloadStorageServices` — stops the
+  request itself; rejects with `S5AbortError` (`name: 'AbortError'`, `cause` = the signal's reason; reads retryable,
+  writes `outcome: 'unknown'`). One signal per call; an aborted start-up leaves nothing behind.
+- `s5.storageServicesStatus`, `s5.onStorageServicesStatusChange()`, `s5.reloadStorageServices()`,
+  `s5.repairStorageServices()` (guarded, lossy escape hatch), `s5.close()`.
+- `S5.create` options: `portalRetry`, `storageServices` (`strict`, reload delays), `portalHints`, `blobMissCache`.
+- Errors and guards: `S5PortalError`, `S5BlobUnavailableError`, `S5BlobNotFoundError`,
+  `S5StorageServicesUnavailableError`, `S5AbortError`, `isS5PathNotFoundError` (`Directory "…" does not exist` and
+  `Path not found: …` keep their exact text and carry `code: 'S5_PATH_NOT_FOUND'`); `User already has an account on this
+  service!` carries `code: 'S5_PORTAL_ACCOUNT_EXISTS'`. No new error message contains "not found" / "does not exist".
+
+### Changed
+
+- **Behaviour change:** start-up with an unreadable account record succeeds degraded instead of reading "no accounts"
+  (or rejecting); `strict: true` restores fail-fast. Uploads with no portal while degraded throw
+  `S5StorageServicesUnavailableError` instead of "No portals available for upload".
+- **Behaviour change:** `recoverIdentityFromSeedPhrase` stores the identity only once it completes.
+- **Behaviour change:** `readFromPublicDirectory` throws on a held file whose blob cannot be fetched (see Fixed).
+
+### Known issues
+
+- In browsers the portal must expose `Retry-After` and `X-S5-Blob-Status` (`Access-Control-Expose-Headers`) and send
+  CORS headers on error responses; otherwise the client falls back to its defaults (never to an immediate retry).
+- The cool-down is per JS realm (not shared across browser tabs). No `AbortSignal` on FS5 `get`/`put`/`list` yet.
+- Pre-existing, unchanged: the HAMT leaf encoding is lossy (beta.56); `does not exist` messages embed the root write URI.
+
 ## [0.9.0-beta.56] - 2026-09-30
 
 ### Fixed

@@ -2,7 +2,7 @@ import { FS5 } from "../fs5.js";
 import { debug } from "../../util/debug.js";
 import { FileRef, DirRef, ListOptions } from "../dirv1/types.js";
 import { encodeS5, decodeS5 } from "../dirv1/cbor-config.js";
-import { isS5DirectoryLoadError } from "../errors.js";
+import { isS5DirectoryLoadError, surfacesLoadError } from "../errors.js";
 
 /**
  * Options for walking directories
@@ -203,7 +203,7 @@ export class DirectoryWalker {
         // Surface it so callers abort/retry (the walk cursor is preserved on the
         // caller side). Genuinely-unreadable dirs (parse/permission/etc.) are
         // still skipped as before.
-        if (isS5DirectoryLoadError(error) && error.retryable) {
+        if (surfacesLoadError(error)) {
           throw error;
         }
         console.warn(`Failed to read directory ${state.path}:`, error);

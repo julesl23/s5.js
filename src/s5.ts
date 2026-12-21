@@ -11,6 +11,9 @@ import { S5APIWithIdentity } from './identity/api.js';
 import { generatePhrase } from './identity/seed_phrase/seed_phrase.js';
 import { utf8ToBytes } from '@noble/ciphers/utils';
 import { ConnectionStatus } from './node/p2p.js';
+import type { PortalRetryOptions } from './identity/portal-policy.js';
+import type { StorageServicesOptions, StorageServicesStatus, BlobMissCacheOptions } from './identity/api.js';
+import { awaitWithSignal, throwIfAborted } from './util/abort.js';
 
 export class S5 {
   private readonly node: S5Node;
@@ -26,6 +29,14 @@ export class S5 {
   private identity?: S5UserIdentity;
   private _fs?: FS5;
   private readonly _dirCacheTtlMs?: number;
+  private readonly _portalRetry?: PortalRetryOptions;
+  private readonly _storageServices?: StorageServicesOptions;
+  private readonly _portalHints?: string[];
+  private readonly _blobMissCache?: BlobMissCacheOptions;
+  private readonly _httpClient?: { fetch: any; FormData: any };
+  private readonly _ssListeners = new Set<(status: StorageServicesStatus) => void>();
+  private _lastForwardedState: StorageServicesStatus['state'] | undefined;
+  private _closed = false;
 
   get crypto(): CryptoImplementation {
     return this.node.crypto;
@@ -55,16 +66,103 @@ export class S5 {
     authStore,
     identity,
     directoryCacheTtlMs,
+    portalRetry,
+    storageServices,
+    portalHints,
+    blobMissCache,
+    httpClient,
   }: {
     node: S5Node;
     authStore: KeyValueStore;
     identity?: S5UserIdentity;
     directoryCacheTtlMs?: number;
+    portalRetry?: PortalRetryOptions;
+    storageServices?: StorageServicesOptions;
+    portalHints?: string[];
+    blobMissCache?: BlobMissCacheOptions;
+    /** Internal: HTTP client for portal requests (defaults per environment). */
+    httpClient?: { fetch: any; FormData: any };
   }) {
     this.node = node;
     this.authStore = authStore;
     this.identity = identity;
     this._dirCacheTtlMs = directoryCacheTtlMs;
+    this._portalRetry = portalRetry;
+    this._storageServices = storageServices;
+    this._portalHints = portalHints;
+    this._blobMissCache = blobMissCache;
+    this._httpClient = httpClient;
+  }
+
+  /** A new identity API wired to this instance's options and status listeners. */
+  private newApiWithIdentity(identity: S5UserIdentity): S5APIWithIdentity {
+    const api = new S5APIWithIdentity(this.node, identity, this.authStore, {
+      portalRetry: this._portalRetry,
+      storageServices: this._storageServices,
+      portalHints: this._portalHints,
+      blobMissCache: this._blobMissCache,
+      httpClient: this._httpClient,
+    });
+    // Only the CURRENT identity's state reaches S5 listeners: a replaced or abandoned API object
+    // closing must never read as "this instance closed".
+    api.onStorageServicesStatusChange((status) => {
+      if (this.apiWithIdentity === api) this.forwardStorageServicesStatus(status);
+    });
+    return api;
+  }
+
+  private forwardStorageServicesStatus(status: StorageServicesStatus): void {
+    if (status.state === this._lastForwardedState) return;
+    this._lastForwardedState = status.state;
+    for (const listener of this._ssListeners) {
+      try { listener(status); } catch { /* a listener must not break the others */ }
+    }
+  }
+
+  /**
+   * State of the portal-account record (beta.57): `loaded`, `absent` (no record yet — or no
+   * identity loaded), `unavailable` (degraded: account writes refuse with
+   * `S5StorageServicesUnavailableError` and it is re-read in the background), `closed`.
+   */
+  get storageServicesStatus(): StorageServicesStatus {
+    return this.apiWithIdentity?.storageServicesStatus ?? { state: 'absent' };
+  }
+
+  /** Subscribe to account-record state changes (e.g. pause/resume on degraded mode). */
+  onStorageServicesStatusChange(callback: (status: StorageServicesStatus) => void): () => void {
+    this._ssListeners.add(callback);
+    return () => { this._ssListeners.delete(callback); };
+  }
+
+  /** Re-read the account record now; joins an attempt already in flight. */
+  async reloadStorageServices(opts?: { signal?: AbortSignal }): Promise<StorageServicesStatus> {
+    if (!this.apiWithIdentity) throw new Error('No identity available');
+    return this.apiWithIdentity.reloadStorageServices(opts);
+  }
+
+  /**
+   * Escape hatch for an account record whose blob every portal reports as not stored: writes an
+   * empty record (lossy). Refuses (`reason: 'unconfirmed'`) unless every portal said so. Needs a
+   * portal that takes uploads (`setPortalAuth`). Never called automatically.
+   */
+  async repairStorageServices(): Promise<{ repaired: boolean; reason?: 'loadable' | 'absent' | 'unconfirmed' }> {
+    if (!this.apiWithIdentity) throw new Error('No identity available');
+    return this.apiWithIdentity.repairStorageServices();
+  }
+
+  /**
+   * Shut this instance down: stop background work (the account-record reload), close the
+   * peer-to-peer sockets, and refuse further account calls. Idempotent.
+   */
+  close(): void {
+    if (this._closed) return;
+    this._closed = true;
+    this.apiWithIdentity?.close();
+    for (const peer of this.node.p2p?.peers?.values?.() ?? []) {
+      try { (peer as any).socket?.close?.(); } catch { /* already closed */ }
+      (peer as any).isConnected = false;
+    }
+    this._ssListeners.clear();
   }
 
   static async create({
@@ -77,20 +175,52 @@ export class S5 {
     ],
     skipIdentityLoad = false,
     directoryCacheTtlMs,
+    portalRetry,
+    storageServices,
+    portalHints,
+    blobMissCache,
+    signal,
     // TODO autoConnectToNewNodes = false,
   }: {
     initialPeers?: string[];
     skipIdentityLoad?: boolean;
     directoryCacheTtlMs?: number;
+    /** Portal retry / cool-down tuning (see `PortalRetryOptions`); defaults suit interactive use. */
+    portalRetry?: PortalRetryOptions;
+    /**
+     * Account-record behaviour (beta.57). By default an existing record that cannot be read starts
+     * the instance degraded (see `storageServicesStatus`); `strict: true` rejects instead.
+     */
+    storageServices?: StorageServicesOptions;
+    /**
+     * Portal URLs to read public blobs from before login — notably the account record itself,
+     * when P2P has no location for it yet (e.g. right after a browser restart).
+     */
+    portalHints?: string[];
+    /** How long a failed blob fetch is remembered per hash (defaults: 120 s / 30 s). */
+    blobMissCache?: BlobMissCacheOptions;
+    /**
+     * Cancel start-up (e.g. a sign-in superseded by a sign-out). An aborted create leaves nothing
+     * running: peer sockets are closed and no background work is started.
+     */
+    signal?: AbortSignal;
     // autoConnectToNewNodes?: boolean;
   }): Promise<S5> {
+    throwIfAborted(signal, 'read');
     const crypto = new JSCryptoImplementation();
     const node = new S5Node(crypto);
     await node.init((name: string) => IDBStore.open(name));
     for (const uri of initialPeers) {
       node.p2p.connectToNode(uri);
     }
-    await node.ensureInitialized();
+    try {
+      await awaitWithSignal(node.ensureInitialized(), signal, 'read');
+    } catch (e) {
+      for (const peer of node.p2p?.peers?.values?.() ?? []) {
+        try { (peer as any).socket?.close?.(); } catch { /* already closed */ }
+      }
+      throw e;
+    }
 
     const authStore = await IDBStore.open("auth");
     if (!skipIdentityLoad && await authStore.contains(utf8ToBytes('identity_main'))) {
@@ -98,19 +228,25 @@ export class S5 {
         (await authStore.get(utf8ToBytes('identity_main'))) as Uint8Array,
 
       );
-      const apiWithIdentity = new S5APIWithIdentity(
-        node,
-        newIdentity,
-        authStore,
-      );
-      await apiWithIdentity.initStorageServices();
       const s5 = new S5({
         node,
         authStore,
         identity: newIdentity,
         directoryCacheTtlMs,
+        portalRetry,
+        storageServices,
+        portalHints,
+        blobMissCache,
       });
+      const apiWithIdentity = s5.newApiWithIdentity(newIdentity);
       s5.apiWithIdentity = apiWithIdentity;
+      try {
+        // Resolves degraded when the account record exists but cannot be read (not strict).
+        await apiWithIdentity.initStorageServices({ signal });
+      } catch (e) {
+        s5.close();
+        throw e;
+      }
       return s5;
     }
     return new S5({
@@ -118,6 +254,10 @@ export class S5 {
       authStore,
       identity: undefined,
       directoryCacheTtlMs,
+      portalRetry,
+      storageServices,
+      portalHints,
+      blobMissCache,
     });
   }
 
@@ -125,33 +265,57 @@ export class S5 {
     return generatePhrase(this.crypto);
   }
 
-  async recoverIdentityFromSeedPhrase(seedPhrase: string): Promise<void> {
+  /**
+   * Load the identity behind `seedPhrase` and read its portal-account record.
+   *
+   * Resolves once the record has been read — or found unreadable, in which case the instance is
+   * degraded (see `storageServicesStatus`) unless `storageServices.strict` is set. The identity
+   * is stored for later `S5.create()` calls only when this completes: a recover that rejects
+   * leaves nothing behind for the next start to pick up (beta.57).
+   */
+  async recoverIdentityFromSeedPhrase(seedPhrase: string, opts?: { signal?: AbortSignal }): Promise<void> {
+    if (this._closed) throw Object.assign(new Error('This S5 instance is closed'), { code: 'S5_CLOSED' });
+    throwIfAborted(opts?.signal, 'read');
     const newIdentity = await S5UserIdentity.fromSeedPhrase(
       seedPhrase,
       this.crypto,
     );
-    this.authStore.put(utf8ToBytes('identity_main'), newIdentity.pack());
-    const apiWithIdentity = new S5APIWithIdentity(
-      this.node,
-      newIdentity,
-      this.authStore,
-    );
-    await apiWithIdentity.initStorageServices();
+    const apiWithIdentity = this.newApiWithIdentity(newIdentity);
+    const previous = this.apiWithIdentity;
+    try {
+      await apiWithIdentity.initStorageServices({ signal: opts?.signal });
+      // Aborted after the read? Still nothing may be left behind.
+      throwIfAborted(opts?.signal, 'read');
+    } catch (e) {
+      apiWithIdentity.close(); // no reload loop, no identity stored
+      throw e;
+    }
+    await this.authStore.put(utf8ToBytes('identity_main'), newIdentity.pack());
     this.apiWithIdentity = apiWithIdentity;
     this.identity = newIdentity;
+    // Its events before the swap were not forwarded: report where the new identity stands now.
+    this.forwardStorageServicesStatus(apiWithIdentity.storageServicesStatus);
+    if (previous && previous !== apiWithIdentity) previous.close();
     // Drop the memoized FS5 so it can't keep serving the previous identity's cached
     // directories. This is the ONLY live-object site that reassigns identity/api;
     // any future logout/switch method MUST clear `_fs` here too.
     this._fs = undefined;
   }
 
-  async registerOnNewPortal(url: string, inviteCode?: string): Promise<void> {
+  /**
+   * Register an account on the portal at `url`. Refused (`S5StorageServicesUnavailableError`)
+   * while the account record cannot be read; idempotent across failures and aborts (a retry
+   * resumes the same pending account — never a second registration). An abort rejects with
+   * `S5AbortError` (`outcome: 'unknown'`).
+   */
+  async registerOnNewPortal(url: string, inviteCode?: string, opts?: { signal?: AbortSignal }): Promise<void> {
     if (!this.hasIdentity) {
       throw new Error('No identity available');
     }
     await this.apiWithIdentity!.registerAccount(
       url,
       inviteCode,
+      opts,
     );
   }
 
@@ -206,11 +370,11 @@ export class S5 {
    * const data = await s5.downloadByCID(cidString);
    * ```
    */
-  async downloadByCID(cid: string | Uint8Array): Promise<Uint8Array> {
+  async downloadByCID(cid: string | Uint8Array, opts?: { signal?: AbortSignal }): Promise<Uint8Array> {
     if (!this.apiWithIdentity) {
       throw new Error('No identity configured. Call recoverIdentityFromSeedPhrase() and registerOnNewPortal() first.');
     }
-    return this.apiWithIdentity.downloadByCID(cid);
+    return this.apiWithIdentity.downloadByCID(cid, opts);
   }
 
   /**
@@ -250,12 +414,13 @@ export class S5 {
   async storePortalCredentials(
     portalUrl: string,
     seed: string,
-    authToken: string
+    authToken: string,
+    opts?: { signal?: AbortSignal },
   ): Promise<void> {
     if (!this.apiWithIdentity) {
       throw new Error('No identity available');
     }
-    await this.apiWithIdentity.storePortalCredentials(portalUrl, seed, authToken);
+    await this.apiWithIdentity.storePortalCredentials(portalUrl, seed, authToken, opts);
   }
 
   /**

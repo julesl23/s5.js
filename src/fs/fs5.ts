@@ -18,6 +18,7 @@ import {
   as404DirLoadError,
   isS5DirectoryLoadError,
   type RepairResult,
+  blobFailureToDirLoadError,
 } from "./errors.js";
 import { concatBytes, bytesToHex } from "@noble/hashes/utils";
 import { encodeLittleEndian } from "../util/little_endian.js";
@@ -1439,8 +1440,7 @@ export class FS5 {
           repairAttempted ||
           !opts?.repair ||
           !isS5DirectoryLoadError(e) ||
-          !e.retryable ||
-          e.reason !== "blob-unavailable"
+          (e.reason !== "blob-unavailable" && e.reason !== "blob-not-found")
         ) {
           throw e;
         }
@@ -1584,7 +1584,7 @@ export class FS5 {
         // MissingEncryptionKey, a registry nobody could be asked, ...) is not this
         // function's business — rebuilding because the registry was unreachable would
         // replace a healthy directory once a peer answers the follow-up read below.
-        if (!isS5DirectoryLoadError(e) || !e.retryable || e.reason !== "blob-unavailable") throw e;
+        if (!isS5DirectoryLoadError(e) || (e.reason !== "blob-unavailable" && e.reason !== "blob-not-found")) throw e;
         meta = null;
       }
       if (meta !== null) {
@@ -2101,6 +2101,15 @@ export class FS5 {
       metadataBytes = await this._downloadDirectoryBlob(hash, opts?.bypassBlobCache);
       dbg('DOWNLOAD', '_getDirectoryMetadata', 'Downloaded blob', { byteLength: metadataBytes.length });
     } catch (error: any) {
+      // Typed blob failures (beta.57) are classified by TYPE — their messages deliberately avoid
+      // "not found". Unavailable ⇒ retryable; authoritative not-found ⇒ dangling, not retryable.
+      if (!opts?.allowEmptyOn404) {
+        const typed = blobFailureToDirLoadError(error, "Directory blob", {
+          path: opts?.path,
+          publicKey: bytesToHex(ks.publicKey),
+        });
+        if (typed) throw typed;
+      }
       const message = error?.message?.toLowerCase() || '';
       dbgError('DOWNLOAD', '_getDirectoryMetadata', 'Download failed', error);
 
@@ -2341,7 +2350,10 @@ export class FS5 {
       if (pending !== undefined) return (await pending).slice();
     }
 
-    const download = this.api.downloadBlobAsBytes(hash);
+    // The options object only when set: a bare S5Node is FS5's api without an identity.
+    const download = bypassCache
+      ? this.api.downloadBlobAsBytes(hash, { bypassCache: true })
+      : this.api.downloadBlobAsBytes(hash);
     if (!bypassCache) this._dirBlobDownloads.set(digest, download);
     try {
       const bytes = await download;
@@ -3056,9 +3068,10 @@ export class FS5 {
       dbg('FS5', 'readFromPublicDirectory', 'SUCCESS', { size: data.length });
       return data;
     } catch (e: any) {
-      const msg = e?.message?.toLowerCase() || '';
-      if (msg.includes('404') || msg.includes('not found')) return undefined;
-      throw e;
+      // The directory holds this file, so a missing content blob is NOT an absent file:
+      // surface it typed (beta.57) — retryable when unavailable, 'blob-not-found' when every
+      // portal said so — instead of the old `undefined`.
+      throw as404DirLoadError(e, "file-content blob");
     }
   }
 

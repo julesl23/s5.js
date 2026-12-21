@@ -13,7 +13,7 @@ export async function signChallenge(
     crypto: CryptoImplementation,
 ): Promise<AccountChallengeResponse> {
     if (challenge.length != CHALLENGE_SIZE) {
-        throw 'Invalid challenge: wrong length';
+        throw new Error('Invalid challenge: wrong length');
     }
 
     const portalHostHash = await crypto.hashBlake3(

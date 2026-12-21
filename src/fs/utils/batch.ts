@@ -3,7 +3,7 @@ import { debug } from "../../util/debug.js";
 import { DirectoryWalker, WalkOptions } from "./walker.js";
 import { FileRef, DirRef, PutOptions } from "../dirv1/types.js";
 import { encodeS5, decodeS5 } from "../dirv1/cbor-config.js";
-import { isS5DirectoryLoadError } from "../errors.js";
+import { isS5DirectoryLoadError, surfacesLoadError } from "../errors.js";
 
 /**
  * Options for batch operations
@@ -164,7 +164,7 @@ export class BatchOperations {
           // dir) is NOT a per-entry failure to skip/continue — skipping it would
           // silently omit part of the source. Surface it (typed) regardless of
           // onError so the caller retries the whole copy.
-          if (isS5DirectoryLoadError(error) && (error as any).retryable) {
+          if ((isS5DirectoryLoadError(error) && (error as any).retryable)) {
             throw error;
           }
           state.failed++;
@@ -187,7 +187,7 @@ export class BatchOperations {
       // PARTIALLY traversed (a subtree was transiently unavailable). Surface it
       // rather than returning a clean-looking result, so a partly-destructive op
       // can't silently report incomplete work as success; callers retry.
-      if (isS5DirectoryLoadError(error) && (error as any).retryable) {
+      if (surfacesLoadError(error)) {
         throw error;
       }
       // Operation was interrupted (genuine/non-retryable): resume cursor.
@@ -269,7 +269,7 @@ export class BatchOperations {
             // A retryable load error (a transiently-unavailable directory whose
             // delete couldn't be confirmed) is not a per-entry failure to skip —
             // surface it (typed) regardless of onError so the caller retries.
-            if (isS5DirectoryLoadError(error) && (error as any).retryable) {
+            if ((isS5DirectoryLoadError(error) && (error as any).retryable)) {
               throw error;
             }
             state.failed++;
@@ -294,7 +294,7 @@ export class BatchOperations {
           // A retryable load error (the top directory's own metadata transiently
           // unavailable) must be surfaced regardless of onError — never buried as
           // a counted failure — so the caller retries the whole delete.
-          if (isS5DirectoryLoadError(error) && (error as any).retryable) {
+          if ((isS5DirectoryLoadError(error) && (error as any).retryable)) {
             throw error;
           }
           state.failed++;
@@ -337,7 +337,7 @@ export class BatchOperations {
       // PARTIALLY traversed (a subtree was transiently unavailable). Surface it
       // rather than returning a clean-looking result, so a partly-destructive op
       // can't silently report incomplete work as success; callers retry.
-      if (isS5DirectoryLoadError(error) && (error as any).retryable) {
+      if (surfacesLoadError(error)) {
         throw error;
       }
       // Operation was interrupted (genuine/non-retryable): resume cursor.
