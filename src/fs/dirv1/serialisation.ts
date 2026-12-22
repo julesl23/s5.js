@@ -1,7 +1,48 @@
 import { encodeS5, decodeS5 } from './cbor-config.js';
 import { debug } from '../../util/debug.js';
+import { S5FolderFormatError } from '../errors.js';
 import type { DirV1, FileRef, DirRef, DirLink, BlobLocation } from './types.js';
 import { FILE_REF_KEYS, DIR_REF_KEYS, DIR_LINK_TYPES, BLOB_LOCATION_TAGS } from './types.js';
+
+/** First element of a folder blob that holds its entries itself. */
+export const MAGIC_SMALL_FOLDER = 'S5.pro';
+/**
+ * First element of a folder blob whose entries are in a tree, since beta.58. Releases up to
+ * beta.57 know only `S5.pro`: they refuse such a folder. That is intended, because a single save
+ * by one of them would strip the keys of all encrypted files in it.
+ */
+export const MAGIC_LARGE_FOLDER = 'S5.pro/hamt2';
+
+/**
+ * Folders in the old large form whose LAST save came from beta.55 or earlier. Those releases kept
+ * the header as the Map they had decoded and wrote `sharding` back as one (`a3 …`). The split
+ * itself, beta.56 and beta.57 write a plain object, which gives other bytes (`b9 00 03 …`).
+ */
+export const savedBeforeBeta56 = new WeakSet<DirV1>();
+
+function lastSavedBeforeBeta56(cbor: Uint8Array): boolean {
+  const word = new TextEncoder().encode('sharding');
+  const at = cbor.subarray(0, 64).findIndex((_, i) => word.every((b, j) => cbor[i + j] === b));
+  return at >= 0 && cbor[at + word.length] === 0xa3;
+}
+
+/**
+ * For large folders: `value` must be a CBOR map with all of `fields`, perhaps some of `optional`, and
+ * nothing else. A field this release does not know would be gone after its next save, which is how
+ * large folders lost the keys of encrypted files. So such a folder is refused.
+ */
+export function checkFields(
+  value: unknown,
+  fields: ReadonlyArray<string | number>,
+  optional: ReadonlyArray<string | number>,
+  what: string,
+  path?: string
+): void {
+  const known = value instanceof Map && [...value.keys()].every((k) => fields.includes(k) || optional.includes(k));
+  if (!known || !fields.every((k) => (value as Map<any, any>).has(k))) {
+    throw new S5FolderFormatError(`${what} has fields this release does not know, or lacks some`, path);
+  }
+}
 
 export class DirV1Serialiser {
   // Serialise DirV1 to CBOR bytes with magic prefix
@@ -77,7 +118,7 @@ export class DirV1Serialiser {
   }
   
   // Serialise a single DirRef
-  private static serialiseDirRef(dirRef: DirRef): Map<number, any> {
+  static serialiseDirRef(dirRef: DirRef): Map<number, any> {
     const result = new Map<number, any>();
     
     // Key 2: link (33 bytes)
@@ -109,7 +150,9 @@ export class DirV1Serialiser {
       if (link.hash) result.set(link.hash, 1);
     } else if (link.type === 'mutable_registry_ed25519') {
       result[0] = DIR_LINK_TYPES.RESOLVER_REGISTRY; // 0xed
-      if (link.publicKey) result.set(link.publicKey, 1);
+      // Without it the link would be stored as 32 zero bytes and lead nowhere, for good.
+      if (!link.publicKey) throw new Error('A folder link cannot be stored without its public key');
+      result.set(link.publicKey, 1);
     }
     
     return result;
@@ -130,7 +173,7 @@ export class DirV1Serialiser {
   }
   
   // Serialise a single FileRef using integer keys
-  private static serialiseFileRef(fileRef: FileRef): Map<number, any> {
+  static serialiseFileRef(fileRef: FileRef): Map<number, any> {
     const result = new Map<number, any>();
     
     // Key 3: hash (required)
@@ -197,13 +240,19 @@ export class DirV1Serialiser {
     // Decode CBOR
     const decoded = decodeS5(cborData);
     
+    // The first element first: a later form may differ in everything that comes after it.
+    const first = Array.isArray(decoded) ? decoded[0] : undefined;
+    if (typeof first === 'string' && first.startsWith(MAGIC_SMALL_FOLDER) && first !== MAGIC_SMALL_FOLDER) {
+      if (first !== MAGIC_LARGE_FOLDER) throw new S5FolderFormatError(`its first element is "${first}"`);
+      this.checkLargeFolder(decoded);
+    }
     if (!Array.isArray(decoded) || decoded.length !== 4) {
       throw new Error('Invalid DirV1 CBOR structure');
     }
     
     const [magic, header, dirsMap, filesMap] = decoded;
     
-    if (magic !== 'S5.pro') {
+    if (magic !== MAGIC_SMALL_FOLDER && magic !== MAGIC_LARGE_FOLDER) {
       throw new Error('Invalid DirV1 magic string');
     }
     
@@ -234,12 +283,36 @@ export class DirV1Serialiser {
       verified: true
     });
 
-    return {
+    const dir: DirV1 = {
       magic,
       header: headerObj,
       dirs,
       files
     };
+    if (headerObj?.sharding && lastSavedBeforeBeta56(cborData)) savedBeforeBeta56.add(dir);
+    return dir;
+  }
+
+  /** Is this a large folder exactly as this release writes it? Other fields of the header are kept by a save. */
+  private static checkLargeFolder(decoded: any[]): void {
+    const [, header, dirs, files] = decoded;
+    const sharding = header instanceof Map ? header.get('sharding') : undefined;
+    if (!sharding) throw new S5FolderFormatError('it does not say where its entries are');
+    if (decoded.length !== 4) throw new S5FolderFormatError(`it has ${decoded.length} parts`);
+    // A save keeps further fields, but their names go through an object, which has only texts.
+    if (![...header.keys()].every((k: unknown) => typeof k === 'string')) {
+      throw new S5FolderFormatError('its header has a field whose name is not a text');
+    }
+    checkFields(sharding, ['type', 'config', 'root'], [], 'its header');
+    checkFields(sharding.get('config'), ['bitsPerLevel', 'maxInlineEntries', 'hashFunction'], [], 'its header');
+    const root = sharding.get('root');
+    checkFields(root, ['cid', 'totalEntries', 'depth', 'fileCount'], ['savesMayBeLost'], 'its header');
+    if (sharding.get('type') !== 'hamt' || !(root.get('cid') instanceof Uint8Array)) {
+      throw new S5FolderFormatError('the way its entries are kept is unknown');
+    }
+    if (!(dirs instanceof Map) || !(files instanceof Map) || dirs.size + files.size > 0) {
+      throw new S5FolderFormatError('there are entries next to the list of its entries');
+    }
   }
   
   /** Recursively turn string-keyed Maps back into plain objects (other values untouched). */
@@ -270,7 +343,7 @@ export class DirV1Serialiser {
   }
   
   // Deserialise a single DirRef
-  private static deserialiseDirRef(dirRefMap: Map<number, any>): DirRef {
+  static deserialiseDirRef(dirRefMap: Map<number, any>): DirRef {
     const linkBytes = dirRefMap.get(DIR_REF_KEYS.LINK);
     if (!linkBytes || !(linkBytes instanceof Uint8Array) || linkBytes.length !== 33) {
       throw new Error('Invalid DirRef link');
@@ -334,7 +407,7 @@ export class DirV1Serialiser {
   }
   
   // Deserialise a single FileRef
-  private static deserialiseFileRef(fileRefMap: Map<number, any>): FileRef {
+  static deserialiseFileRef(fileRefMap: Map<number, any>): FileRef {
     const hash = fileRefMap.get(FILE_REF_KEYS.HASH);
     if (!hash || !(hash instanceof Uint8Array)) {
       throw new Error('Invalid FileRef hash');

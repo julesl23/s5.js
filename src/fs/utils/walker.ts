@@ -140,7 +140,6 @@ export class DirectoryWalker {
           cursor: state.dirCursor ? 'resuming' : 'fresh'
         });
 
-        let hasMore = false;
         for await (const result of this.fs.list(state.path, listOptions)) {
           const { name, type, cursor: nextCursor } = result;
           const entryPath = state.path === "/" ? `/${name}` : `${state.path}/${name}`;
@@ -186,14 +185,11 @@ export class DirectoryWalker {
           }
 
           state.dirCursor = nextCursor;
-          hasMore = true;
         }
 
-        // If we've finished this directory, clear the cursor
-        if (!hasMore) {
-          state.path = "";
-          state.dirCursor = undefined;
-        }
+        // Without a limit, `list` ends only when the directory is finished.
+        state.path = "";
+        state.dirCursor = undefined;
 
       } catch (error) {
         // A transient/unavailable directory (retryable load error) must NOT be

@@ -7,6 +7,129 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Post-grant releases are summarised below. For exhaustive per-version notes (including production-hardening fixes across beta.2–beta.44), see [`docs/POST_GRANT_UPDATE.md`](docs/POST_GRANT_UPDATE.md).
 
+## [0.9.0-beta.58] - 2026-12-22
+
+Large folders. **Update every program that writes, and pin this version exactly.**
+
+> **Warning: the 1,000th entry of a folder destroys data in every release up to and including beta.57.** Files and
+> direct subfolders are counted together. The save that adds it drops the encryption keys, times and media types of all
+> files in the folder; subfolders are then answered with `does not exist`; from about 30,000 entries on, saves and
+> deletes are lost although the call succeeds. **One program that is not updated is enough** to do this to a folder.
+>
+> **Copies made with `BatchOperations.copyDirectory` and thumbnails of encrypted images made by `putImage` or
+> `getThumbnail` are stored unencrypted by beta.57 and earlier:** whoever has the address of such a copy or thumbnail can
+> read it. Updating does not change what is stored. **Replacing a readable copy or thumbnail does not remove the old one
+> from the portal;** only the portal's operator can do that. What to do: see
+> [Readable copies and thumbnails](docs/API.md#readable-copies-and-thumbnails-from-earlier-releases).
+>
+> **If your app passes its own `key` for encryption: a different key for every file and every save.** With the same key
+> twice, whoever has both stored contents and knows one of them can read the other. This applies to every release, this
+> one included. Keys made by the library are always new. See [Encryption Key Storage](docs/API.md#encryption-key-storage).
+
+### Fixed
+
+- **Large folders keep every detail of every entry.** An entry in a large folder is now written by the same function as
+  in a small one: key, time, media type, earlier versions, addresses of subfolders. New stored form, first element
+  `"S5.pro/hamt2"`; releases up to beta.57 refuse it instead of damaging it.
+- **Saves, replacements and deletes stick at every size.** Changed parts of the tree are stored children first, and the
+  folder refers to the new ones only when all of them are stored. A save to a folder with 30,000 encrypted files sends
+  about 250 KB instead of 1.8 MB.
+- **Folders damaged by earlier releases are read as far as possible** and stored in the new form with the next save:
+  subfolders come back, entries that were listed but not found are found, files that beta.55 or earlier saved next to the
+  tree appear again, and of two versions of one file both are kept (`name (recovered 3f9c21ab).ext`). Keys that were
+  dropped cannot be brought back.
+- **Pages of `list()` advance in large folders;** `walk`, `count`, `copyDirectory` and `deleteDirectory` finish (they
+  never ended). `fileCount` and `directoryCount` are right, times are numbers, an emptied large folder can be deleted.
+- **`copyDirectory` keeps encrypted files encrypted,** each copy with a new key. A file that cannot be decrypted or
+  encrypted again fails with an error, and nothing of it is stored. A file without a stored media type gets none invented:
+  the copy of such a text was read as bytes.
+- **Thumbnails of encrypted images are encrypted,** each with a new key, in `putImage` and when `getThumbnail` creates one
+  later. A thumbnail that cannot be encrypted is not stored.
+- **Reading a text file can no longer end a Node process.** `get` tries every text as CBOR, and in Node cbor-x handed that
+  to `cbor-extract`, a decoder written in C++. Its version 2.2.0 does not check lengths: a text such as "zebra crossing at
+  noon" usually ended the process at the first or second read, and no error can be caught. The JavaScript decoder that
+  browsers have always used is now used in Node as well, and cbor-x is new enough to bring a corrected `cbor-extract`.
+  **For older releases:** `npm ls cbor-extract` shows the version; `npm update cbor-extract` replaces 2.2.0 (2.2.1 to 2.2.3
+  passed the same test). Or start Node with `CBOR_NATIVE_ACCELERATION_DISABLED=true`.
+- **`delete()` answers for the attempt that counted.** It could answer `true` although nothing was removed, when its save
+  was refused once and another tab had filled the folder in between.
+- **`S5DirectoryLoadError.path` is the real path.** Spaces, umlauts and `?` were percent-encoded or cut off, so
+  `repairDirectory(err.path)` repaired nothing.
+- `getByCID` and `cidToPath` report the load error when the content was not found and a part of the tree is gone for good.
+  They answered "not in the file system".
+- `repairDirectory` of a subfolder works although a part of its large parent is missing.
+- Large folders are found the same way with and without WebAssembly. Until beta.57 a browser that blocks it could not find
+  what other browsers had saved.
+- **Names are read exactly as they were stored.** Names cut in the middle of an emoji (`"Holiday photos 😀".slice(0, 16)`)
+  and long names that begin with the invisible character U+FEFF came back changed. Two such files in one folder could
+  become one by reading it, and the next save lost the other. What is stored under such a name stays usable by it.
+- **A save below a folder whose address does not follow from its name is refused** with "Missing write access …". It was
+  reported as done and lost. This concerns folders whose name was changed when it was stored (`���`), and folders linked
+  from elsewhere. Reading them works. To save there again, copy the folder to a new name.
+- `copyDirectory` of a folder into its own subfolder is refused; it never ended.
+
+### Added
+
+- `S5FileKeyLostError` (`code: 'S5_FILE_KEY_LOST'`; with `path`, `hash`, `cid`, `size`), `S5FolderFormatError`
+  (`'S5_FOLDER_FORMAT'`), `S5InvalidPathError`, each with a guard (`isS5FileKeyLostError`, …).
+- `S5DirectoryLoadError` reason `'link-lost'`; `repairDirectory` reason `'entries-unavailable'`.
+- `detailsLost` on entries of `list()` and `getMetadata()`; `savesMayBeLost` on `getMetadata()` of a folder.
+- [API.md](docs/API.md#hamt-implementation-details) describes the stored form, what can be recovered, and how old and new
+  versions behave side by side.
+
+### Changed
+
+- **Behaviour change:** `get` throws `S5FileKeyLostError` for an encrypted file whose key was dropped; it returned
+  scrambled bytes.
+- **Behaviour change:** nothing new can be created under `.` or `..` (`S5InvalidPathError`). `home/..` used to reach the
+  root folder.
+- **Behaviour change: names that change when they are stored are refused for everything new** (`S5InvalidPathError`, before
+  anything is uploaded): names with half an emoji, and names longer than 64 bytes that begin with U+FEFF. This applies to
+  files and folders in `put`, `createFile`, `createDirectory`, and to such files in `copyDirectory` (counted in `failed`).
+  Cut texts with `Array.from(title).slice(0, 16).join("")` instead of `title.slice(0, 16)`. The same error comes when a file
+  is to be replaced or deleted by such a name and the folder holds one that only looks like it: use the name `list()` gives.
+- **Behaviour change:** `copyDirectory` throws when the target is inside the source.
+- `cbor-x` is pinned to exactly 1.6.9 (was `^1.6.0`), because its versions read some names and numbers differently. A
+  program that still has 1.6.0 reads numbers from -4,294,967,296 to -2,147,483,649 that this version stores in objects as
+  wrong, positive numbers.
+- **Behaviour change:** a large folder with fields or parts this version does not know is refused with
+  `S5FolderFormatError`. `walk`, `count`, `copyDirectory`, `deleteDirectory` and `cidToPath` throw for it instead of
+  leaving it out.
+- **Behaviour change:** public readers get an error (`'link-lost'`) below an old large folder where they got `undefined`,
+  until its owner saves there.
+- **Behaviour change:** while a part of a large folder cannot be loaded, saves to it fail (retryable) and write nothing.
+- `list()` of a large folder has another order than in beta.57; `getMetadata().sharding.config.maxInlineEntries` is 100,
+  `sharding.root` has `fileCount`.
+- The documentation said that large folders match the Rust implementation (s5-rs). They do not: s5-rs has no HAMT and
+  cannot read them.
+
+### Every behaviour change since beta.47 (npm `latest` until now)
+
+| Since | What your code will notice |
+| --- | --- |
+| beta.48 | A failed portal login rejects instead of going on without a login |
+| beta.49 | `s5.fs` is always the same object, and folders are cached for 30 s: a read can be that far behind another device or tab (`directoryCacheTtlMs`; `{ fresh: true }` since beta.56) |
+| beta.50 | A folder or file that is there but cannot be loaded throws `S5DirectoryLoadError` instead of reading as `undefined` or empty. **`retryable: true` means "try again", never "not there".** Applies to reads, saves, `walk`, copy and delete |
+| beta.50 | `ensureIdentityInitialized()` throws for a root folder that is there but has neither `home` nor `archive`, instead of creating both empty |
+| beta.55 | `S5.create()` rejects after 30 s without a network instead of waiting for ever; blob downloads and uploads have time limits |
+| beta.56 | A linked folder without a registry entry throws (`'entry-unavailable'`); it read as absent |
+| beta.56 | Without any connected peer: creating a new folder is refused; an unknown one throws `'registry-unavailable'` |
+| beta.56 | `delete()` of something under a missing folder answers `false` and no longer creates that folder |
+| beta.57 | Start-up with an unreadable account record succeeds in a limited state (`storageServicesStatus`); account changes, and uploads without a portal, then throw `S5StorageServicesUnavailableError`. For the old behaviour: `S5.create({ storageServices: { strict: true } })` |
+| beta.57 | Uploads to a busy portal are not repeated at once; errors are `S5PortalError` with `retryAfterMs` |
+| beta.57 | `readFromPublicDirectory` throws if the file is there but its content cannot be fetched |
+| beta.57 | `recoverIdentityFromSeedPhrase` stores the identity only when it is complete |
+| beta.58 | See "Changed" above; also `err.path` without encoding, and `delete()` answering `false` when this call removed nothing |
+
+### Known issues
+
+- An old large folder of which one part is gone for good can be read by name, but neither listed nor saved to.
+- `copyDirectory` stores what `get` returns: JSON saved as text arrives as CBOR and reads the same, and a short text whose
+  first letter looks like a CBOR length (`"ax"`) loses that letter, as `get` does. Not new.
+- `getThumbnail` returns a stored thumbnail as it is, also a readable one from an earlier release.
+- `DirectoryWalker` cursors cannot resume. Not new.
+- `Directory "…" does not exist` messages contain the root write key. Not new; do not log them.
+
 ## [0.9.0-beta.57] - 2026-10-02
 
 Portal load protection, after the 2026-10-02 overload of `s5.platformlessai.ai` (reported by the Fabstir v2 UI developer;
@@ -72,7 +195,7 @@ conditions from the S5 portal developer and the Platformless AI SDK developer). 
 - In browsers the portal must expose `Retry-After` and `X-S5-Blob-Status` (`Access-Control-Expose-Headers`) and send
   CORS headers on error responses; otherwise the client falls back to its defaults (never to an immediate retry).
 - The cool-down is per JS realm (not shared across browser tabs). No `AbortSignal` on FS5 `get`/`put`/`list` yet.
-- Pre-existing, unchanged: the HAMT leaf encoding is lossy (beta.56); `does not exist` messages embed the root write URI.
+- Pre-existing, unchanged: the HAMT leaf encoding is lossy (beta.56; fixed in beta.58); `does not exist` messages embed the root write URI.
 
 ## [0.9.0-beta.56] - 2026-09-30
 
@@ -109,7 +232,7 @@ conditions from the S5 portal developer and the Platformless AI SDK developer). 
 
 ### Known issues (found during this release, not fixed)
 
-- **The HAMT leaf encoder is lossy:** a sharded directory stores only `hash`/`size` for a file (dropping `media_type`, `timestamp` and `extra` — including an encrypted file's key) and only `link.type`/`link.hash` for a subdirectory (dropping its public key). When a directory shards, its subdirectories become unaddressable and its encrypted files unreadable. Fixing it changes the HAMT storage encoding and needs its own plan (Rust byte-compatibility).
+- **The HAMT leaf encoder is lossy (fixed in beta.58):** a sharded directory stores only `hash`/`size` for a file (dropping `media_type`, `timestamp` and `extra` — including an encrypted file's key) and only `link.type`/`link.hash` for a subdirectory (dropping its public key). When a directory shards, its subdirectories become unaddressable and its encrypted files unreadable. Fixing it changes the HAMT storage encoding and needs its own plan (Rust byte-compatibility).
 - Cross-device writes (P3) are still last-writer-wins without notice: the S5 protocol has no acknowledgement for a registry put.
 - **Security (pre-existing):** `Directory "…" does not exist` and `Parent Directory of "…" does not exist` embed the full `fs5://write:<rootWriteKey>@…` URI, so a user's root write key reaches any log that records these errors. The message is parsed by downstream consumers, so changing it will be coordinated in a follow-up release.
 
@@ -193,6 +316,12 @@ conditions from the S5 portal developer and the Platformless AI SDK developer). 
 - Purely additive to the public API except the `s5.fs` identity (now a stable reference); no protocol or serialization changes.
 - HAMT is unaffected: the cache holds only the `DirV1` + registry entry; HAMT nodes load downstream from the returned (content-addressed, immutable) DirV1.
 
+## [0.9.0-beta.48] - 2026-04-24
+
+### Fixed
+
+- **A failed portal login is no longer swallowed.** `setupAccount` logged the error and went on with `Bearer undefined`: reads worked, every upload answered 401, and `registerOnNewPortal` said "User already has an account on this service!". Now the call that starts the storage services rejects with the login's own error. (Entry added with beta.58; it was missing.)
+
 ## [0.9.0-beta.47] - 2026-04-19
 
 ### Added
@@ -241,7 +370,7 @@ This release represents the culmination of an 8-month Sia Foundation grant to en
 - **Added** simplified filesystem API with `get()`, `put()`, `delete()`, `list()`, and `getMetadata()` operations
 - **Added** automatic path normalization and Unicode support
 - **Added** CBOR-based DirV1 directory format for deterministic serialization
-- **Added** DAG-CBOR encoding for cross-implementation compatibility
+- **Added** CBOR encoding with a fixed order of fields (corrected in 2026: this entry said "DAG-CBOR encoding for cross-implementation compatibility"; the encoding is neither DAG-CBOR nor read by other implementations)
 - **Added** cursor-based pagination for efficient large directory iteration
 - **Added** directory creation and management utilities
 

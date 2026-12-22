@@ -27,7 +27,7 @@
  */
 
 import type { FS5 } from './fs5.js';
-import { isS5DirectoryLoadError } from './errors.js';
+import { isS5DirectoryLoadError, isUnreadableFolder } from './errors.js';
 
 /**
  * Advanced CID-aware file system operations
@@ -84,7 +84,7 @@ export class FS5Advanced {
       if (!fileRef || !fileRef.hash) {
         throw new Error(`Failed to extract CID for file: ${path}`);
       }
-      return fileRef.hash;
+      return fileRef.hash.slice(); // a copy: the folder it comes from is cached
     }
 
     // For directories, compute CID from directory structure
@@ -149,7 +149,8 @@ export class FS5Advanced {
    *
    * @param cid - The CID to search for (32 bytes)
    * @returns The path if found, null if not found
-   * @throws Error if CID is invalid
+   * @throws Error if CID is invalid; the load error if it was not found and a part of the tree
+   *   could not be read
    *
    * @example
    * ```typescript
@@ -169,12 +170,16 @@ export class FS5Advanced {
     // 2. If not found, search .cid directory (temporary paths)
 
     // First pass: exclude .cid directory
-    let foundPath = await this._searchForCID(cid, '', true);
+    const skipped: unknown[] = [];
+    let foundPath = await this._searchForCID(cid, '', true, skipped);
 
     // Second pass: if not found, search .cid directory only
     if (!foundPath) {
-      foundPath = await this._searchForCID(cid, 'home/.cid', false);
+      foundPath = await this._searchForCID(cid, 'home/.cid', false, skipped);
     }
+
+    // `null` means "there is no such content". With a part of the tree unread that is not certain.
+    if (!foundPath && skipped.length > 0) throw skipped[0];
 
     return foundPath;
   }
@@ -289,8 +294,11 @@ export class FS5Advanced {
    * @param cid - The CID to search for
    * @param basePath - The base path to start searching from
    * @param excludeCidDir - Whether to exclude the .cid directory from search
+   * @param skipped - Collects the load errors of parts that were passed over
    */
-  private async _searchForCID(cid: Uint8Array, basePath: string, excludeCidDir: boolean = false): Promise<string | null> {
+  private async _searchForCID(
+    cid: Uint8Array, basePath: string, excludeCidDir: boolean, skipped: unknown[]
+  ): Promise<string | null> {
     try {
       // List entries in current directory
       const entries: string[] = [];
@@ -324,7 +332,7 @@ export class FS5Advanced {
 
           // If directory, search recursively
           if (metadata.type === 'directory') {
-            const foundPath = await this._searchForCID(cid, entryPath, excludeCidDir);
+            const foundPath = await this._searchForCID(cid, entryPath, excludeCidDir, skipped);
             if (foundPath) {
               return foundPath;
             }
@@ -335,10 +343,12 @@ export class FS5Advanced {
           // as "not found". Surface it so cidToPath/getByCID retry rather than
           // returning a false absent (which could cause a wrong re-upload / false
           // data-loss to the user).
-          if ((isS5DirectoryLoadError(error) && (error as any).retryable)) {
+          // The same for a folder that is there but cannot be looked into.
+          if ((isS5DirectoryLoadError(error) && (error as any).retryable) || isUnreadableFolder(error)) {
             throw error;
           }
-          // Skip entries that cause non-retryable errors (parse, etc.)
+          // Anything else stands in the way of this entry only: search on, and remember a load error.
+          if (isS5DirectoryLoadError(error)) skipped.push(error);
           continue;
         }
       }
@@ -348,10 +358,10 @@ export class FS5Advanced {
       // A retryable load error means this directory is transiently unavailable,
       // not absent — never collapse it to "CID not found". Propagate so the
       // caller can retry.
-      if ((isS5DirectoryLoadError(error) && (error as any).retryable)) {
+      if ((isS5DirectoryLoadError(error) && (error as any).retryable) || isUnreadableFolder(error)) {
         throw error;
       }
-      // Directory genuinely doesn't exist / non-retryable read failure: return null.
+      if (isS5DirectoryLoadError(error)) skipped.push(error);
       return null;
     }
   }

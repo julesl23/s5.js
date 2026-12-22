@@ -72,9 +72,7 @@ export class FS5MediaExtensions {
         const thumbnailBuffer = await thumbnailResult.blob.arrayBuffer();
         const thumbnailData = new Uint8Array(thumbnailBuffer);
 
-        await this.fs5.put(thumbnailPath, thumbnailData, {
-          mediaType: thumbnailResult.blob.type
-        });
+        await this.putThumbnail(thumbnailPath, thumbnailData, thumbnailResult.blob.type, !!putOptions.encryption);
 
         result.thumbnailPath = thumbnailPath;
       } catch (error) {
@@ -122,8 +120,8 @@ export class FS5MediaExtensions {
     }
 
     // No thumbnail exists, generate on-demand
-    const imageData = await this.fs5.get(path);
-    if (!imageData) {
+    const image = await this.fs5._read(path);
+    if (!image?.content) {
       throw new Error(`Image not found: ${path}`);
     }
 
@@ -134,7 +132,7 @@ export class FS5MediaExtensions {
       throw new Error(`File is not an image: ${path}`);
     }
 
-    const blob = new Blob([new Uint8Array(imageData as Uint8Array)], { type: mimeType });
+    const blob = new Blob([new Uint8Array(image.content as Uint8Array)], { type: mimeType });
 
     const thumbnailResult = await ThumbnailGenerator.generateThumbnail(blob, {
       maxWidth: 256,
@@ -150,9 +148,7 @@ export class FS5MediaExtensions {
       const thumbnailDataArr = new Uint8Array(thumbnailBuffer);
 
       try {
-        await this.fs5.put(thumbnailPath, thumbnailDataArr, {
-          mediaType: thumbnailResult.blob.type
-        });
+        await this.putThumbnail(thumbnailPath, thumbnailDataArr, thumbnailResult.blob.type, image.encrypted);
       } catch (error) {
         // Cache write failed, but we still have the thumbnail
         console.warn('Failed to cache thumbnail:', error);
@@ -160,6 +156,17 @@ export class FS5MediaExtensions {
     }
 
     return thumbnailResult.blob;
+  }
+
+  /**
+   * Store a thumbnail. That of an encrypted image is encrypted as well, always with a new key: never
+   * with the image's own one, which may be a key of the app. If that fails, it is not stored.
+   */
+  private async putThumbnail(path: string, data: Uint8Array, mediaType: string, encrypted: boolean): Promise<void> {
+    await this.fs5.put(path, data, {
+      mediaType,
+      ...(encrypted ? { encryption: { algorithm: 'xchacha20-poly1305' as const } } : {})
+    });
   }
 
   /**

@@ -92,23 +92,25 @@ describe("delete() never writes when there is nothing to delete, and judges empt
     expect(await C.get("home/big/last.txt")).toBe("last");
   }, 60000);
 
-  test("T6.5 (revised) a directory inside a sharded parent is never deleted on a guess", async () => {
-    // Planned as "an empty directory inside a sharded parent can be deleted". Blocked by a
-    // separate pre-existing bug (recorded, not fixed in beta.56): the HAMT leaf encoder keeps
-    // only link.type/link.hash of a DirRef, so a child directory's public key is lost when its
-    // parent shards and the child can no longer be read. What must hold regardless: a child
-    // that cannot be read is never judged empty — nothing is deleted, nothing is written.
-    await makeSharded(B, "big", () => B.createDirectory("home/big", "sub").then(() => undefined));
-    expect(await names(tab(), "home/big")).toContain("sub");
+  test("T6.5 inside a sharded parent: an empty directory is deleted, a filled one never", async () => {
+    // In beta.56 and beta.57 neither could be judged: a child's address was lost when its parent
+    // reached 1,000 entries. Fixed in beta.58 (more cases: large-folder.test.ts, T3.13).
+    await makeSharded(B, "big", async () => {
+      await B.createDirectory("home/big", "empty");
+      await B.put("home/big/filled/x.txt", "x");
+    });
 
     const sets = recordSets(api);
     try {
-      expect(await tab().delete("home/big/sub")).toBe(false);
+      expect(await tab().delete("home/big/filled")).toBe(false);
       expect(sets.keys).toEqual([]);
     } finally {
       sets.restore();
     }
-    expect(await names(tab(), "home/big")).toContain("sub");
+    expect(await tab().delete("home/big/empty")).toBe(true);
+    const left = await names(tab(), "home/big");
+    expect(left).toContain("filled");
+    expect(left).not.toContain("empty");
   }, 60000);
 
   test("T6.6 a file delete still works; a parent that cannot be loaded surfaces its retryable error (never 'false')", async () => {

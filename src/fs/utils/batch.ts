@@ -1,9 +1,9 @@
-import { FS5 } from "../fs5.js";
+import { FS5, normalizePath } from "../fs5.js";
 import { debug } from "../../util/debug.js";
 import { DirectoryWalker, WalkOptions } from "./walker.js";
 import { FileRef, DirRef, PutOptions } from "../dirv1/types.js";
 import { encodeS5, decodeS5 } from "../dirv1/cbor-config.js";
-import { isS5DirectoryLoadError, surfacesLoadError } from "../errors.js";
+import { isS5DirectoryLoadError, isS5FolderFormatError, surfacesLoadError } from "../errors.js";
 
 /**
  * Options for batch operations
@@ -72,7 +72,8 @@ export class BatchOperations {
   }
 
   /**
-   * Copy a directory and all its contents to a new location
+   * Copy a directory and all its contents to a new location. Encrypted files stay encrypted: each
+   * copy gets a new key. A file that cannot be decrypted or encrypted again fails (`errors`).
    * @param sourcePath Source directory path
    * @param destPath Destination directory path
    * @param options Batch operation options
@@ -95,6 +96,12 @@ export class BatchOperations {
       cursor,
       preserveMetadata = true
     } = options;
+
+    // Every copied folder would be one more folder to copy, without end.
+    const [from, to] = [normalizePath(sourcePath), normalizePath(destPath)];
+    if (recursive && to.startsWith(`${from}/`)) {
+      throw new Error(`Cannot copy the folder "${from}" into itself ("${to}")`);
+    }
 
     try {
       // Ensure destination directory exists
@@ -132,19 +139,17 @@ export class BatchOperations {
             // (get() === undefined); a present file may decode to a falsy value
             // (empty string, 0, false) which must still be copied, and a transient
             // content-404 now throws retryable (handled by the catch below).
-            const fileData = await this.fs.get(path);
-            if (fileData === undefined) continue;
+            const file = await this.fs._read(path);
+            if (file?.content === undefined) continue;
 
             const putOptions: PutOptions = {};
-            if (preserveMetadata) {
-              // Get metadata to preserve media type
-              const metadata = await this.fs.getMetadata(path);
-              if (metadata?.mediaType) {
-                putOptions.mediaType = metadata.mediaType;
-              }
-            }
+            // What came decrypted out of an encrypted file goes back encrypted, with a new key.
+            if (file.encrypted) putOptions.encryption = { algorithm: 'xchacha20-poly1305' };
+            // Only what is stored: `getMetadata` fills in a type for a file that has none, and with
+            // that one the copy of a text would be read as bytes.
+            if (preserveMetadata && file.mediaType) putOptions.mediaType = file.mediaType;
 
-            await this.fs.put(targetPath, fileData, putOptions);
+            await this.fs.put(targetPath, file.content, putOptions);
           }
 
           state.success++;
@@ -374,7 +379,7 @@ export class BatchOperations {
     } catch (error) {
       // A directory on the path that cannot be loaded right now is not "missing":
       // surface it (typed, retryable) instead of trying to create over it.
-      if (isS5DirectoryLoadError(error)) throw error;
+      if (isS5DirectoryLoadError(error) || isS5FolderFormatError(error)) throw error;
       // Directory doesn't exist, need to create it
     }
 

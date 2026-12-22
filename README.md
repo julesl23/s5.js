@@ -11,7 +11,7 @@ An enhanced JavaScript/TypeScript SDK for the S5 decentralized storage network, 
 - 🔐 **Built-in Encryption**: Automatic encryption for private data
 - 📦 **CBOR Serialization**: Deterministic encoding for cross-platform compatibility
 - 🌐 **Browser & Node.js**: Works in both environments
-- 🗂️ **HAMT Sharding**: Automatic directory sharding for millions of entries
+- 🗂️ **HAMT Sharding**: Automatic directory sharding from 1,000 entries on
 - 🚶 **Directory Walker**: Recursive traversal with filters and resumable cursors
 - 📋 **Batch Operations**: High-level copy/delete operations with progress tracking
 - 🖼️ **Media Processing**: WASM-based image metadata extraction with Canvas fallback
@@ -41,7 +41,7 @@ An enhanced JavaScript/TypeScript SDK for the S5 decentralized storage network, 
 - **BrowserCompat**: Browser capability detection and strategy selection
 - **CanvasMetadataExtractor**: Fallback image processing using Canvas API
 
-See the [API Documentation](./docs/API.md) for detailed usage examples.
+See the [API Documentation](https://github.com/julesl23/s5.js/blob/main/docs/API.md) for detailed usage examples.
 
 ## Installation
 
@@ -316,6 +316,19 @@ Expected output: 10/10 tests passing
 - **Use Fresh Identities**: The new deterministic key derivation system requires fresh identities. Old accounts created with the previous system won't work.
 - **Portal URL**: Use `https://s5.vup.cx` which has the updated API. Other portals may not have the required updates.
 - **Path Requirements**: All paths must start with either `home/` or `archive/`
+- **Folders with 1,000 or more entries**: every release up to and including beta.57 loses data in them (keys of
+  encrypted files, subfolders, saves). Fixed in beta.58. Update **every** program that writes, and pin the exact
+  version. See [Folders damaged by earlier releases](https://github.com/julesl23/s5.js/blob/main/docs/API.md#folders-damaged-by-earlier-releases)
+- **Copies and thumbnails of encrypted files**: beta.57 and earlier stored them unencrypted (`copyDirectory`, `putImage`,
+  `getThumbnail`). Since beta.58 they are encrypted. Replacing an old one does not remove it from the portal. See
+  [Readable copies and thumbnails](https://github.com/julesl23/s5.js/blob/main/docs/API.md#readable-copies-and-thumbnails-from-earlier-releases)
+- **Your own encryption keys**: never use one twice, neither for two files nor for two saves of one file. Leave `key` out,
+  and the library makes a new one for every save. See [Encryption Key Storage](https://github.com/julesl23/s5.js/blob/main/docs/API.md#encryption-key-storage)
+- **File names cut in the middle of an emoji** (`title.slice(0, 16)`) are refused for new files and folders since beta.58.
+  See [Path Resolution](https://github.com/julesl23/s5.js/blob/main/docs/API.md#path-resolution)
+- **Node.js with beta.57 or earlier**: reading certain text files, for example one that begins with "z", can end
+  the process if `npm ls cbor-extract` shows 2.2.0. Until you update: `npm update cbor-extract`, or start Node with
+  `CBOR_NATIVE_ACCELERATION_DISABLED=true`
 
 ## Performance Benchmarks
 
@@ -352,7 +365,7 @@ node test/integration/test-hamt-real-portal.js
 
 ### Benchmark Results
 
-See [BENCHMARKS.md](./docs/BENCHMARKS.md) for detailed performance analysis showing:
+See [BENCHMARKS.md](https://github.com/julesl23/s5.js/blob/main/docs/BENCHMARKS.md) for detailed performance analysis showing:
 - HAMT activation at exactly 1000 entries
 - O(log n) scaling verified up to 100K+ entries
 - ~800ms per operation on real S5 network
@@ -450,7 +463,7 @@ console.log(path); // "home/document.txt"
 - `verifyCID(cid, data, crypto)` - Verify CID matches data
 - `cidToString(cid)` - Convert to hex string
 
-See the [Advanced API Documentation](./docs/API.md#advanced-cid-api) for complete details.
+See the [Advanced API Documentation](https://github.com/julesl23/s5.js/blob/main/docs/API.md#advanced-cid-api) for complete details.
 
 ## Encryption
 
@@ -474,8 +487,8 @@ console.log(data); // Original decrypted data
 ### User-Provided Encryption Keys
 
 ```typescript
-// Use your own 32-byte encryption key
-const myKey = new Uint8Array(32); // Your secure key
+// Use your own 32-byte encryption key: a new one for every file and every save
+const myKey = new Uint8Array(32);
 crypto.getRandomValues(myKey);
 
 await s5.fs.put("home/private/document.txt", "Secret content", {
@@ -505,14 +518,14 @@ const content = await s5.fs.get("home/private/document.txt");
 - ✅ Automatic decryption with directory access
 - ⚠️ Access control: Secure your directory access credentials
 
-For complete encryption documentation, examples, and security best practices, see the [Encryption section in API.md](./docs/API.md#encryption).
+For complete encryption documentation, examples, and security best practices, see the [Encryption section in API.md](https://github.com/julesl23/s5.js/blob/main/docs/API.md#encryption).
 
 ## Documentation
 
-- [API Documentation](./docs/API.md) - Complete API reference with examples
+- [API Documentation](https://github.com/julesl23/s5.js/blob/main/docs/API.md) - Complete API reference with examples
 - [Implementation Status](./docs/IMPLEMENTATION.md) - Development progress tracking
 - [Milestones](./docs/MILESTONES.md) - Grant milestone tracking
-- [Benchmarks](./docs/BENCHMARKS.md) - Performance analysis and results
+- [Benchmarks](https://github.com/julesl23/s5.js/blob/main/docs/BENCHMARKS.md) - Performance analysis and results
 
 ## Development
 
@@ -944,7 +957,7 @@ The implementation has been benchmarked to ensure efficient operation:
 - **Memory usage**: ~650 bytes per directory entry
 - **Network latency**: ~800ms per operation on real S5 network
 
-See [BENCHMARKS.md](./docs/BENCHMARKS.md) for detailed results.
+See [BENCHMARKS.md](https://github.com/julesl23/s5.js/blob/main/docs/BENCHMARKS.md) for detailed results.
 
 ## Testing & Integration
 

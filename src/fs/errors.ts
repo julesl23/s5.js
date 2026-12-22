@@ -25,6 +25,9 @@
  *   entire user subtrees — the root would re-publish `home`/`archive` as empty at a
  *   valid next revision. None of their messages uses the certain-absence wording
  *   (`does not exist`, `Path not found`).
+ * - Behind a lost link → `retryable === false`, `reason: 'link-lost'` (beta.58): beta.57 or earlier
+ *   dropped the address of this subfolder. Its owner's app restores it with the next save to the
+ *   parent; until then a public reader cannot get there.
  * - Structurally incomplete (e.g. a root that exists but is missing
  *   `home`/`archive`, with no transient failure involved): throw
  *   `S5DirectoryLoadError` with `retryable === false`. Retrying cannot fix this;
@@ -37,7 +40,8 @@ export type S5DirectoryLoadReason =
   | "blob-unavailable"
   | "blob-not-found"
   | "registry-unavailable"
-  | "entry-unavailable";
+  | "entry-unavailable"
+  | "link-lost";
 
 /** One source's outcome when fetching a blob (`portal` is a host, or `"p2p"`). */
 export type S5BlobAttempt = PortalAttempt;
@@ -78,7 +82,7 @@ export class S5DirectoryLoadError extends Error {
   readonly publicKey?: string;
 
   /**
-   * Why the directory cannot be loaded. All reasons are retryable except `'blob-not-found'`:
+   * Why the directory cannot be loaded. All reasons are retryable except `'link-lost'` and `'blob-not-found'`:
    * every configured portal answered its authoritative "not stored here" for the directory's
    * blob — a dangling entry, to be repaired or re-uploaded rather than retried (beta.57).
    * `repairDirectory` acts on `'blob-unavailable'` and `'blob-not-found'` only — rebuilding a
@@ -171,6 +175,112 @@ export function as404DirLoadError(
 }
 
 /**
+ * An encrypted file whose key is gone: its folder reached 1,000 entries under beta.57 or earlier,
+ * and those releases dropped the keys (and times and media types) of all entries at that moment.
+ * Up to beta.57 `get` returned the scrambled bytes as if they were the content.
+ *
+ * The library cannot bring the key back. An app that has its own copy of it can read the file with
+ * `fs.downloadAndDecryptBlob(err.hash, key, err.size)` and then save it again with `put`.
+ */
+export class S5FileKeyLostError extends Error {
+  readonly retryable = false;
+  /** Stable, bundle-independent discriminator (prefer over `instanceof`). */
+  readonly code = "S5_FILE_KEY_LOST";
+  readonly path: string;
+  /** Address of the encrypted content: 32 bytes, and the same as a CID string. */
+  readonly hash: Uint8Array;
+  readonly cid: string;
+  /** Size of the original content in bytes. */
+  readonly size: number;
+
+  constructor(path: string, hash: Uint8Array, cid: string, size: number) {
+    super(
+      `The key of the encrypted file "${path}" was lost when its folder reached 1,000 entries under ` +
+        `an earlier release (beta.57 or before). The content is still stored, but only somebody who ` +
+        `has the key can read it. Saving the file again replaces it.`
+    );
+    this.name = "S5FileKeyLostError";
+    this.path = path;
+    this.hash = hash.slice();
+    this.cid = cid;
+    this.size = size;
+    Object.setPrototypeOf(this, S5FileKeyLostError.prototype);
+  }
+}
+
+/** Type guard for the lost-key error (bundle-safe). */
+export function isS5FileKeyLostError(e: unknown): e is S5FileKeyLostError {
+  return typeof e === "object" && e !== null && (e as { code?: unknown }).code === "S5_FILE_KEY_LOST";
+}
+
+/**
+ * A folder is stored in a way this version cannot read, most likely by a newer version. The folder
+ * is there and nothing was changed: the app has to be updated.
+ */
+export class S5FolderFormatError extends Error {
+  readonly retryable = false;
+  /** Stable, bundle-independent discriminator (prefer over `instanceof`). */
+  readonly code = "S5_FOLDER_FORMAT";
+  /** What exactly was unexpected. */
+  readonly detail: string;
+  /** The folder (`""` for the root). Set wherever the reader knows it. */
+  readonly path?: string;
+
+  constructor(detail: string, path?: string) {
+    super(
+      `${path === undefined ? "A folder" : `The folder "${path}"`} is stored in a form that this version ` +
+        `of S5.js cannot read (${detail}). It was probably written by a newer version: update the app. ` +
+        `Nothing was changed.`
+    );
+    this.name = "S5FolderFormatError";
+    this.detail = detail;
+    if (path !== undefined) this.path = path;
+    Object.setPrototypeOf(this, S5FolderFormatError.prototype);
+  }
+}
+
+/** Type guard for the folder-format error (bundle-safe). */
+export function isS5FolderFormatError(e: unknown): e is S5FolderFormatError {
+  return typeof e === "object" && e !== null && (e as { code?: unknown }).code === "S5_FOLDER_FORMAT";
+}
+
+/**
+ * Something new was to be created under a name that cannot be used:
+ * - `.` or `..`. They are not directions (there is no "folder above" in a path), and an app that
+ *   joins names typed by a user should learn about it instead of getting a folder called "..".
+ * - A name that changes when it is stored: with half an emoji in it (`title.slice(0, 16)` can cut
+ *   one in two), or a long one that begins with the invisible character U+FEFF.
+ *
+ * Also thrown when a file is to be replaced or deleted by a name of the second kind and the folder
+ * holds one that only looks like it: nobody can tell whether that is the file that is meant.
+ */
+export class S5InvalidPathError extends Error {
+  readonly retryable = false;
+  /** Stable, bundle-independent discriminator (prefer over `instanceof`). */
+  readonly code = "S5_INVALID_PATH";
+  /** The name that was refused. */
+  readonly segment: string;
+
+  constructor(segment: string, reason?: "changes" | "looks-alike") {
+    super(
+      reason === "looks-alike"
+        ? `"${segment}" changes when it is stored, and the folder holds a file whose name looks like it. ` +
+          "To replace or delete that file, use the name that list() gives."
+        : `"${segment}" cannot be used as the name of a new file or folder` +
+          (reason ? ": it changes when it is stored (half an emoji in it, or U+FEFF at its beginning)." : ".")
+    );
+    this.name = "S5InvalidPathError";
+    this.segment = segment;
+    Object.setPrototypeOf(this, S5InvalidPathError.prototype);
+  }
+}
+
+/** Type guard for the invalid-path error (bundle-safe). */
+export function isS5InvalidPathError(e: unknown): e is S5InvalidPathError {
+  return typeof e === "object" && e !== null && (e as { code?: unknown }).code === "S5_INVALID_PATH";
+}
+
+/**
  * Outcome of `FS5.repairDirectory`.
  *
  * `repaired: false` always means **nothing was written**:
@@ -179,6 +289,9 @@ export function as404DirLoadError(
  *   has since resolved is a no-op, not a rebuild.
  * - `"absent"`    — no registry entry at this key; there is nothing to repair, and a
  *   normal write will create the directory through the usual guarded path.
+ * - `"entries-unavailable"` — the folder itself can be loaded, but it has 1,000 entries or more and
+ *   a part of the list of them cannot. Rebuilding would lose the part that is there. Retry later,
+ *   unless reading the folder says `reason: "blob-not-found"`: then that part is gone for good.
  * - `"not-derivable"` — the parent links this name to a public key that does not match
  *   the one derived from the path (an externally-linked/mounted directory). Repair
  *   needs the derived write key, so it refuses rather than write to the wrong key.
@@ -193,7 +306,7 @@ export function as404DirLoadError(
 export type RepairResult =
   | {
       repaired: false;
-      reason: "loadable" | "absent" | "not-derivable";
+      reason: "loadable" | "absent" | "not-derivable" | "entries-unavailable";
       path: string;
       publicKey: string;
     }
@@ -244,12 +357,20 @@ export function blobFailureToDirLoadError(
 }
 
 /**
- * Must this load error reach the caller rather than be skipped? Retryable ones (the tree was
- * only partly read) and a dangling directory (`'blob-not-found'` — visible and fixable, never
- * silently dropped from a walk, copy or delete).
+ * A folder that is there and that this reader cannot look into: stored in an unknown form, or
+ * behind a link whose address was lost. Leaving it out would report "there is nothing".
  */
-export function surfacesLoadError(e: unknown): e is S5DirectoryLoadError {
-  return isS5DirectoryLoadError(e) && (e.retryable || e.reason === "blob-not-found");
+export function isUnreadableFolder(e: unknown): boolean {
+  return isS5FolderFormatError(e) || (isS5DirectoryLoadError(e) && e.reason === "link-lost");
+}
+
+/**
+ * Must this load error reach the caller rather than be skipped? Retryable ones (the tree was
+ * only partly read), a dangling directory (`'blob-not-found'` — visible and fixable, never
+ * silently dropped from a walk, copy or delete), and a folder this reader cannot look into.
+ */
+export function surfacesLoadError(e: unknown): boolean {
+  return (isS5DirectoryLoadError(e) && (e.retryable || e.reason === "blob-not-found")) || isUnreadableFolder(e);
 }
 
 /**

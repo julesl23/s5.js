@@ -1,6 +1,6 @@
 {
   "name": "@julesl23/s5js",
-  "version": "0.9.0-beta.57",
+  "version": "0.9.0-beta.58",
   "type": "module",
   "description": "Enhanced TypeScript SDK for S5 decentralized storage with path-based API, media processing, and directory utilities",
   "main": "./dist/src/index.js",
@@ -79,7 +79,7 @@
     "@noble/ed25519": "^2.1.0",
     "@noble/hashes": "^1.8.0",
     "axios": "^1.11.0",
-    "cbor-x": "^1.6.0",
+    "cbor-x": "1.6.9",
     "cors": "^2.8.5",
     "debug": "^4.4.3",
     "express": "^5.1.0",

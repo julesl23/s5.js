@@ -1,818 +1,480 @@
-import { FileRef, DirRef } from "../dirv1/types.js";
-import { HAMTNode, HAMTChild, HAMTConfig } from "./types.js";
-import { HAMTBitmapOps, HAMTHasher } from "./utils.js";
-import { S5APIInterface } from "../../api/s5.js";
-import { encodeS5, decodeS5 } from "../dirv1/cbor-config.js";
-import { base64UrlNoPaddingEncode } from "../../util/base64.js";
-import { as404DirLoadError } from "../errors.js";
+import type { DirRef, FileRef } from "../dirv1/types.js";
+import { decodeS5, encodeS5 } from "../dirv1/cbor-config.js";
+import { DIR_REF_KEYS, FILE_REF_KEYS } from "../dirv1/types.js";
+import { DirV1Serialiser, checkFields } from "../dirv1/serialisation.js";
+import { S5FolderFormatError } from "../errors.js";
+import type { HAMTConfig, TreeBlobs, TreeChild, TreeEntry, TreeNode } from "./types.js";
+import { HAMTBitmapOps, HAMTHasher, wellFormed } from "./utils.js";
+
+/** Version of the stored tree. Version 1 is the old, lossy form: see `old-form.ts`. */
+export const TREE_VERSION = 2;
 
 /**
- * Hash Array Mapped Trie implementation for efficient large directory storage
+ * The tree that holds the entries of a large folder: a hash array mapped trie.
+ *
+ * - Keys are `f:<name>` for files and `d:<name>` for folders. The hash of the key, read five bits
+ *   at a time from its low end, says which slot of each node leads to the entry. This is the ONLY
+ *   rule for finding a place, at every depth.
+ * - A slot holds either a leaf (entries, stored inside the node) or the address of a further node,
+ *   which is a blob of its own. A leaf with more than `maxInlineEntries` entries becomes a node,
+ *   unless all bits of the hash are used up: then it simply grows.
+ * - Entries are ordered by those same digits, then by name. The order therefore does not depend on
+ *   how the tree happens to be split, and "continue after this key" works across changes.
+ *
+ * **Changes happen in memory.** They mark every node up to the root. `commit()` stores the marked
+ * nodes, children before parents, and enters each new address in its parent; only then can the
+ * tree be serialised. (Up to beta.57 a changed node was uploaded at once and its new address was
+ * ignored in two places: from about 30,000 entries on, saves and deletes were silently lost.)
+ *
+ * A tree that is only read is never changed, so readers may share one. Whoever wants to change a
+ * tree must open a copy of their own.
  */
 export class HAMT {
-  private rootNode: HAMTNode | null = null;
-  private config: HAMTConfig;
-  private nodeCache: Map<string, HAMTNode> = new Map();
-  private bitmapOps: HAMTBitmapOps;
-  private hasher: HAMTHasher;
-  private initialized = false;
+  /**
+   * Levels below the root, as far as this instance has met them: exact after `fromEntries`, and
+   * never lowered by a deletion.
+   */
+  deepest = 0;
+  readonly config: HAMTConfig;
+  private readonly bits: HAMTBitmapOps;
+  private readonly hasher = new HAMTHasher();
+  /** Deepest level that still has bits of the hash to go by. */
+  private readonly maxDepth: number;
+  private root: TreeNode;
 
-  constructor(
-    private api: S5APIInterface,
+  constructor(private readonly blobs: TreeBlobs, config?: Partial<HAMTConfig>) {
+    this.config = { bitsPerLevel: 5, maxInlineEntries: 100, hashFunction: 0, ...config };
+    this.bits = new HAMTBitmapOps(this.config.bitsPerLevel);
+    this.maxDepth = Math.ceil(64 / this.config.bitsPerLevel) - 1;
+    this.root = { bitmap: 0, children: [], count: 0, depth: 0, changed: false };
+  }
+
+  /** Number of entries in the tree. */
+  get count(): number {
+    return this.root.count;
+  }
+
+  /** A new tree with these entries (keys must be distinct). Nothing is stored yet. */
+  static async fromEntries(
+    blobs: TreeBlobs,
+    entries: Iterable<TreeEntry>,
     config?: Partial<HAMTConfig>
-  ) {
-    // Default configuration
-    this.config = {
-      bitsPerLevel: 5,
-      maxInlineEntries: 1000, // Default value from design
-      hashFunction: 0,
-      ...config
-    };
-
-    this.bitmapOps = new HAMTBitmapOps(this.config.bitsPerLevel);
-    this.hasher = new HAMTHasher();
+  ): Promise<HAMT> {
+    const tree = new HAMT(blobs, config);
+    await tree.hasher.initialize();
+    const placed = Array.from(entries, (entry) => ({ entry, order: tree.orderOf(tree.hashOf(entry[0])) }));
+    placed.sort((a, b) => (a.order < b.order ? -1 : a.order > b.order ? 1 : a.entry[0] < b.entry[0] ? -1 : 1));
+    tree.root = tree.buildNode(placed.map((p) => p.entry), 0);
+    return tree;
   }
 
-  /**
-   * Initialize the HAMT (ensure hasher is ready)
-   */
-  private async ensureInitialized(): Promise<void> {
-    if (!this.initialized) {
-      await this.hasher.initialize();
-      this.initialized = true;
-    }
+  /** Add or replace an entry. Answers `true` if the key is new. */
+  async insert(key: string, value: FileRef | DirRef): Promise<boolean> {
+    await this.hasher.initialize();
+    return this.insertAt(this.root, this.hashOf(key), key, value);
   }
 
-  /**
-   * Insert a key-value pair into the HAMT
-   */
-  async insert(key: string, value: FileRef | DirRef): Promise<void> {
-    await this.ensureInitialized();
-    
-    const hash = await this.hasher.hashKey(key, this.config.hashFunction);
-
-    if (!this.rootNode) {
-      // Create root with a single leaf containing all entries initially
-      const leaf: HAMTChild = {
-        type: "leaf",
-        entries: [[key, value]]
-      };
-      
-      this.rootNode = {
-        bitmap: 1, // Single leaf at index 0
-        children: [leaf],
-        count: 1,
-        depth: 0
-      };
-    } else {
-      await this._insertAtNode(this.rootNode, hash, 0, key, value);
-    }
-  }
-
-  /**
-   * Retrieve a value by key
-   */
   async get(key: string): Promise<FileRef | DirRef | undefined> {
-    await this.ensureInitialized();
-    
-    if (!this.rootNode) {
-      return undefined;
+    await this.hasher.initialize();
+    const hash = this.hashOf(key);
+    let node = this.root;
+    for (;;) {
+      const slot = this.bits.getIndex(hash, node.depth);
+      if (!this.bits.hasBit(node.bitmap, slot)) return undefined;
+      const child = node.children[this.bits.getChildIndex(node.bitmap, slot)];
+      if (child.type === "leaf") return child.entries.find(([k]) => k === key)?.[1];
+      node = await this.load(child, node.depth + 1);
     }
-
-    const hash = await this.hasher.hashKey(key, this.config.hashFunction);
-    return this._getFromNode(this.rootNode, hash, 0, key);
   }
 
-  /**
-   * Delete a key-value pair from the HAMT
-   * @param key Key to delete
-   * @returns true if deleted, false if not found
-   */
+  /** Remove an entry. Answers whether it was there. */
   async delete(key: string): Promise<boolean> {
-    await this.ensureInitialized();
-    
-    if (!this.rootNode) {
-      return false;
-    }
-
-    const hash = await this.hasher.hashKey(key, this.config.hashFunction);
-    const deleted = await this._deleteFromNode(this.rootNode, hash, 0, key);
-    
-    // If root becomes empty after deletion, reset it
-    if (this.rootNode.count === 0) {
-      this.rootNode = null;
-    }
-    
-    return deleted;
+    await this.hasher.initialize();
+    return this.deleteAt(this.root, this.hashOf(key), key);
   }
 
   /**
-   * Delete from a specific node
+   * All entries in the order of the tree; with `afterKey`, only those behind that key. The key
+   * itself need not (or no longer) be in the tree. `ahead`: how many further nodes to load while
+   * one is being read; for callers who want everything.
    */
-  private async _deleteFromNode(
-    node: HAMTNode,
-    hash: bigint,
-    depth: number,
-    key: string
-  ): Promise<boolean> {
-    // Special case: if we have a single leaf at index 0
-    if (node.children.length === 1 && 
-        node.children[0].type === "leaf" && 
-        node.bitmap === 1) {
-      const leaf = node.children[0];
-      const entryIndex = leaf.entries.findIndex(([k, _]) => k === key);
-      
-      if (entryIndex >= 0) {
-        leaf.entries.splice(entryIndex, 1);
-        node.count--;
-        
-        // If leaf becomes empty, remove it
-        if (leaf.entries.length === 0) {
-          node.children = [];
-          node.bitmap = 0;
-        }
-        
-        return true;
-      }
-      return false;
-    }
-
-    const index = this.bitmapOps.getIndex(hash, depth);
-
-    if (!this.bitmapOps.hasBit(node.bitmap, index)) {
-      return false; // No child at this position
-    }
-
-    const childIndex = this.bitmapOps.getChildIndex(node.bitmap, index);
-    const child = node.children[childIndex];
-
-    if (child.type === "leaf") {
-      const entryIndex = child.entries.findIndex(([k, _]) => k === key);
-      
-      if (entryIndex >= 0) {
-        child.entries.splice(entryIndex, 1);
-        node.count--;
-        
-        // If leaf becomes empty, remove it from parent
-        if (child.entries.length === 0) {
-          node.children.splice(childIndex, 1);
-          node.bitmap = this.bitmapOps.unsetBit(node.bitmap, index);
-        }
-        
-        return true;
-      }
-      return false;
-    } else {
-      // Navigate to child node
-      const childNode = await this._loadNode(child.cid);
-      const deleted = await this._deleteFromNode(childNode, hash, depth + 1, key);
-      
-      if (deleted) {
-        node.count--;
-        
-        // Update the stored node
-        if (childNode.count > 0) {
-          await this._storeNode(childNode, child.cid);
-        } else {
-          // Child node is empty, remove it
-          node.children.splice(childIndex, 1);
-          node.bitmap = this.bitmapOps.unsetBit(node.bitmap, index);
-        }
-      }
-      
-      return deleted;
-    }
+  async *entries(afterKey?: string, ahead = 0): AsyncIterableIterator<TreeEntry> {
+    await this.hasher.initialize();
+    const after = afterKey === undefined ? undefined : { key: afterKey, hash: this.hashOf(afterKey) };
+    yield* this.iterate(this.root, ahead, after);
   }
 
   /**
-   * Insert at a specific node
+   * Store every changed node, children before parents. The listing blob itself is up to the caller.
+   *
+   * One upload after the other: the portal policy takes two failures in a row for a busy portal and
+   * gives up, so uploads side by side would turn one short interruption into a failed save.
    */
-  private async _insertAtNode(
-    node: HAMTNode,
-    hash: bigint,
-    depth: number,
-    key: string,
-    value: FileRef | DirRef
-  ): Promise<boolean> {
-    // Special case: if we have a single leaf at index 0, handle it specially
-    if (node.children.length === 1 && 
-        node.children[0].type === "leaf" && 
-        node.bitmap === 1) {
-      const leaf = node.children[0];
-      
-      // Check if key already exists
-      const existingIndex = leaf.entries.findIndex(([k, _]) => k === key);
-      if (existingIndex >= 0) {
-        leaf.entries[existingIndex] = [key, value];
-        return false;
-      } else {
-        // Add entry
-        leaf.entries.push([key, value]);
-        node.count++;
-        
-        // Check if we need to split
-        if (leaf.entries.length > this.config.maxInlineEntries) {
-          await this._splitLeaf(node, 0, depth);
-        }
-        
-        return true;
+  async commit(): Promise<void> {
+    const levels: Array<Array<TreeChild & { type: "node" }>> = [];
+    const collect = (node: TreeNode) => {
+      for (const child of node.children) {
+        if (child.type !== "node" || !child.node?.changed) continue;
+        (levels[child.node.depth] ??= []).push(child);
+        collect(child.node);
+      }
+    };
+    collect(this.root);
+
+    for (const level of levels.reverse()) {
+      for (const child of level ?? []) {
+        const encoded = this.encodeNode(child.node!);
+        const bytes = encodeS5(encoded);
+        this.checkReadable(decodeS5(bytes), child.node!);
+        const { hash } = await this.blobs.uploadBlob(new Blob([bytes as BlobPart]));
+        child.cid = blobAddress(hash);
+        child.node!.changed = false;
       }
     }
+  }
 
-    const index = this.bitmapOps.getIndex(hash, depth);
+  /** The bytes of the listing blob. Throws if a node has changes that `commit()` has not stored. */
+  serialise(): Uint8Array {
+    const bytes = encodeS5(
+      new Map<string, any>([
+        ["version", TREE_VERSION],
+        [
+          "config",
+          new Map<string, any>([
+            ["bitsPerLevel", this.config.bitsPerLevel],
+            ["hashFunction", this.config.hashFunction],
+            ["maxInlineEntries", this.config.maxInlineEntries],
+          ]),
+        ],
+        ["root", this.encodeNode(this.root)],
+      ])
+    );
+    this.checkReadable(decodeS5(bytes).get("root"), this.root);
+    return bytes;
+  }
 
-    if (!this.bitmapOps.hasBit(node.bitmap, index)) {
-      // No child at this position - create new leaf
-      const childIndex = this.bitmapOps.getChildIndex(node.bitmap, index);
-      const leaf: HAMTChild = {
-        type: "leaf",
-        entries: [[key, value]]
-      };
+  /** Open a stored tree (form version 2). Nodes below the listing are loaded when needed. */
+  static async deserialise(data: Uint8Array, blobs: TreeBlobs): Promise<HAMT> {
+    const decoded = decodeS5(data);
+    const version = decoded instanceof Map ? decoded.get("version") : undefined;
+    if (version !== TREE_VERSION) {
+      throw new S5FolderFormatError(`the list of its entries has version ${String(version)}`, blobs.path);
+    }
+    checkFields(decoded, ["version", "config", "root"], [], "the list of its entries", blobs.path);
+    const config = decoded.get("config");
+    checkFields(config, ["bitsPerLevel", "hashFunction", "maxInlineEntries"], [], "the list of its entries", blobs.path);
+    const bitsPerLevel = config.get("bitsPerLevel");
+    const hashFunction = config.get("hashFunction");
+    if (![1, 2, 3, 4, 5].includes(bitsPerLevel) || (hashFunction !== 0 && hashFunction !== 1)) {
+      throw new S5FolderFormatError("the list of its entries uses settings this version does not know", blobs.path);
+    }
+    const tree = new HAMT(blobs, { bitsPerLevel, hashFunction, maxInlineEntries: config.get("maxInlineEntries") });
+    await tree.hasher.initialize();
+    tree.root = tree.decodeNode(decoded.get("root"), 0);
+    return tree;
+  }
 
-      // Insert into sparse array
-      node.children.splice(childIndex, 0, leaf);
-      node.bitmap = this.bitmapOps.setBit(node.bitmap, index);
+  /** Number of levels below the root (reads the whole tree). */
+  async getDepth(): Promise<number> {
+    const deepest = async (node: TreeNode): Promise<number> => {
+      let depth = node.depth;
+      for (const child of node.children) {
+        if (child.type === "node") depth = Math.max(depth, await deepest(await this.load(child, node.depth + 1)));
+      }
+      return depth;
+    };
+    return deepest(this.root);
+  }
+
+  // --- changing -------------------------------------------------------------------------------
+
+  private async insertAt(node: TreeNode, hash: bigint, key: string, value: FileRef | DirRef): Promise<boolean> {
+    const slot = this.bits.getIndex(hash, node.depth);
+    const at = this.bits.getChildIndex(node.bitmap, slot);
+
+    if (!this.bits.hasBit(node.bitmap, slot)) {
+      node.children.splice(at, 0, { type: "leaf", entries: [[key, value]] });
+      node.bitmap = this.bits.setBit(node.bitmap, slot);
       node.count++;
+      node.changed = true;
       return true;
+    }
+
+    const child = node.children[at];
+    if (child.type === "node") {
+      const added = await this.insertAt(await this.load(child, node.depth + 1), hash, key, value);
+      if (added) node.count++;
+      node.changed = true; // also for a replacement: the address of the child changes
+      return added;
+    }
+
+    node.changed = true;
+    const existing = child.entries.findIndex(([k]) => k === key);
+    if (existing >= 0) {
+      child.entries[existing] = [key, value];
+      return false;
+    }
+    child.entries.splice(this.firstBehind(child.entries, hash, key), 0, [key, value]);
+    node.count++;
+    if (child.entries.length > this.config.maxInlineEntries && node.depth < this.maxDepth) {
+      node.children[at] = { type: "node", node: this.buildNode(child.entries, node.depth + 1) };
+    }
+    return true;
+  }
+
+  private async deleteAt(node: TreeNode, hash: bigint, key: string): Promise<boolean> {
+    const slot = this.bits.getIndex(hash, node.depth);
+    if (!this.bits.hasBit(node.bitmap, slot)) return false;
+    const at = this.bits.getChildIndex(node.bitmap, slot);
+    const child = node.children[at];
+
+    let empty: boolean;
+    if (child.type === "leaf") {
+      const existing = child.entries.findIndex(([k]) => k === key);
+      if (existing < 0) return false;
+      child.entries.splice(existing, 1);
+      empty = child.entries.length === 0;
     } else {
-      // Child exists at this position
-      const childIndex = this.bitmapOps.getChildIndex(node.bitmap, index);
-      const child = node.children[childIndex];
-
-      if (child.type === "leaf") {
-        // Check if key already exists
-        const existingIndex = child.entries.findIndex(([k, _]) => k === key);
-        
-        if (existingIndex >= 0) {
-          // Update existing entry
-          child.entries[existingIndex] = [key, value];
-          return false; // No new entry added
-        } else {
-          // Add new entry
-          child.entries.push([key, value]);
-          node.count++;
-          
-          // Check if we need to split this leaf
-          if (child.entries.length > this.config.maxInlineEntries) {
-            await this._splitLeaf(node, childIndex, depth);
-          }
-          return true;
-        }
-      } else {
-        // Navigate to child node
-        const childNode = await this._loadNode(child.cid);
-        const added = await this._insertAtNode(childNode, hash, depth + 1, key, value);
-        if (added) {
-          node.count++;
-          // Update the stored node
-          await this._storeNode(childNode, child.cid);
-        }
-        return added;
-      }
+      const below = await this.load(child, node.depth + 1);
+      if (!(await this.deleteAt(below, hash, key))) return false;
+      empty = below.count === 0;
     }
+
+    node.count--;
+    node.changed = true;
+    if (empty) {
+      node.children.splice(at, 1);
+      node.bitmap = this.bits.unsetBit(node.bitmap, slot);
+    }
+    return true;
   }
 
-  /**
-   * Split a leaf node when it exceeds maxInlineEntries
-   */
-  private async _splitLeaf(
-    parentNode: HAMTNode,
-    leafIndex: number,
-    depth: number
-  ): Promise<void> {
-    const leaf = parentNode.children[leafIndex];
-    if (leaf.type !== "leaf") {
-      throw new Error("Cannot split non-leaf node");
+  /** A node (with all levels below it) for entries that are already in the order of the tree. */
+  private buildNode(entries: TreeEntry[], depth: number): TreeNode {
+    this.deepest = Math.max(this.deepest, depth);
+    const node: TreeNode = { bitmap: 0, children: [], count: entries.length, depth, changed: true };
+    for (let start = 0; start < entries.length; ) {
+      const slot = this.bits.getIndex(this.hashOf(entries[start][0]), depth);
+      let end = start + 1;
+      while (end < entries.length && this.bits.getIndex(this.hashOf(entries[end][0]), depth) === slot) end++;
+      const own = entries.slice(start, end);
+      node.children.push(
+        own.length > this.config.maxInlineEntries && depth < this.maxDepth
+          ? { type: "node", node: this.buildNode(own, depth + 1) }
+          : { type: "leaf", entries: own }
+      );
+      node.bitmap = this.bits.setBit(node.bitmap, slot);
+      start = end;
     }
-
-    // Special case: if this is the initial single leaf at root
-    if (parentNode.bitmap === 1 && parentNode.children.length === 1 && depth === 0) {
-      // Clear the parent and redistribute all entries
-      parentNode.bitmap = 0;
-      parentNode.children = [];
-      parentNode.count = 0;
-
-      // Re-insert all entries at the current depth
-      for (const [entryKey, entryValue] of leaf.entries) {
-        const entryHash = await this.hasher.hashKey(entryKey, this.config.hashFunction);
-        const entryIndex = this.bitmapOps.getIndex(entryHash, depth);
-        
-        if (!this.bitmapOps.hasBit(parentNode.bitmap, entryIndex)) {
-          // Create new leaf for this index
-          const childIndex = this.bitmapOps.getChildIndex(parentNode.bitmap, entryIndex);
-          const newLeaf: HAMTChild = {
-            type: "leaf",
-            entries: [[entryKey, entryValue]]
-          };
-          parentNode.children.splice(childIndex, 0, newLeaf);
-          parentNode.bitmap = this.bitmapOps.setBit(parentNode.bitmap, entryIndex);
-          parentNode.count++;
-        } else {
-          // Add to existing leaf at this index
-          const childIndex = this.bitmapOps.getChildIndex(parentNode.bitmap, entryIndex);
-          const existingChild = parentNode.children[childIndex];
-          if (existingChild.type === "leaf") {
-            existingChild.entries.push([entryKey, entryValue]);
-            parentNode.count++;
-          }
-        }
-      }
-    } else {
-      // Normal case: create a new internal node to replace the leaf
-      const newNode: HAMTNode = {
-        bitmap: 0,
-        children: [],
-        count: 0, // Will be updated as we insert
-        depth: depth + 1
-      };
-
-      // Re-insert all entries into the new node
-      for (const [key, value] of leaf.entries) {
-        const hash = await this.hasher.hashKey(key, this.config.hashFunction);
-        await this._insertAtNode(newNode, hash, depth + 1, key, value);
-      }
-
-      // Store the new node and get its CID
-      const cid = await this._storeNode(newNode);
-
-      // Replace the leaf with a node reference
-      parentNode.children[leafIndex] = {
-        type: "node",
-        cid: cid
-      };
-    }
-  }
-
-  /**
-   * Store a node and return its CID
-   */
-  private async _storeNode(node: HAMTNode, existingCid?: Uint8Array): Promise<Uint8Array> {
-    const serialized = this._serializeNode(node);
-    const blob = new Blob([serialized as BlobPart]);
-    const { hash } = await this.api.uploadBlob(blob);
-    
-    // Update cache
-    const cacheKey = base64UrlNoPaddingEncode(hash);
-    this.nodeCache.set(cacheKey, node);
-    
-    return hash;
-  }
-
-  /**
-   * Load a node from its CID
-   */
-  private async _loadNode(cid: Uint8Array): Promise<HAMTNode> {
-    const cacheKey = base64UrlNoPaddingEncode(cid);
-    
-    // Check cache first
-    const cached = this.nodeCache.get(cacheKey);
-    if (cached) {
-      return cached;
-    }
-
-    // Load from storage. A 404 here (a sharded directory's internal HAMT node
-    // transiently unavailable) is re-typed as a retryable S5DirectoryLoadError so
-    // consumers (walker/batch/list) surface it instead of silently dropping the
-    // sharded subtree — see as404DirLoadError.
-    let data: Uint8Array;
-    try {
-      data = await this.api.downloadBlobAsBytes(cid);
-    } catch (e) {
-      throw as404DirLoadError(e, "HAMT node blob");
-    }
-    const node = this._deserializeNode(data);
-    
-    // Add to cache
-    this.nodeCache.set(cacheKey, node);
-    
     return node;
   }
 
-  /**
-   * Serialize a single node
-   */
-  private _serializeNode(node: HAMTNode): Uint8Array {
-    return encodeS5(this._prepareNodeForSerialization(node));
+  // --- order ----------------------------------------------------------------------------------
+
+  private hashOf(key: string): bigint {
+    return this.hasher.hash(key, this.config.hashFunction);
   }
 
-  /**
-   * Deserialize a single node
-   */
-  private _deserializeNode(data: Uint8Array): HAMTNode {
-    const decoded = decodeS5(data);
-    return this._reconstructNode(decoded);
-  }
-
-  /**
-   * Reconstruct a HAMTNode from decoded data
-   */
-  private _reconstructNode(data: Map<string, any> | any): HAMTNode {
-    // Handle both Map and plain object for compatibility
-    const isMap = data instanceof Map;
-    const getField = (field: string) => isMap ? data.get(field) : data[field];
-    
-    const childrenData = getField('children') as Array<any>;
-    const children: HAMTChild[] = childrenData.map((child: any) => {
-      const childIsMap = child instanceof Map;
-      const getChildField = (field: string) => childIsMap ? child.get(field) : child[field];
-      
-      if (getChildField('type') === "node") {
-        return {
-          type: "node",
-          cid: getChildField('cid')
-        };
-      } else {
-        // Reconstruct leaf entries
-        const entriesData = getChildField('entries') as Array<[string, any]>;
-        const entries: [string, FileRef | DirRef][] = entriesData.map(([k, v]: [string, any]) => {
-          const vIsMap = v instanceof Map;
-          const getVField = (field: string) => vIsMap ? v.get(field) : v[field];
-          
-          if (k.startsWith("f:")) {
-            // FileRef
-            const fileRef: FileRef = { 
-              hash: getVField('hash'), 
-              size: getVField('size')
-            };
-            const mediaType = getVField('media_type');
-            if (mediaType) fileRef.media_type = mediaType;
-            return [k, fileRef] as [string, FileRef];
-          } else {
-            // DirRef
-            const linkData = getVField('link');
-            const linkIsMap = linkData instanceof Map;
-            const link = linkIsMap ? {
-              type: linkData.get('type'),
-              hash: linkData.get('hash')
-            } : linkData;
-            const dirRef: DirRef = { link };
-            return [k, dirRef] as [string, DirRef];
-          }
-        });
-        
-        return {
-          type: "leaf",
-          entries
-        };
-      }
-    });
-    
-    return {
-      bitmap: getField('bitmap'),
-      children,
-      count: getField('count'),
-      depth: getField('depth')
-    };
-  }
-
-  /**
-   * Get from a specific node
-   */
-  private async _getFromNode(
-    node: HAMTNode,
-    hash: bigint,
-    depth: number,
-    key: string
-  ): Promise<FileRef | DirRef | undefined> {
-    // Special case: if we have a single leaf at index 0, search in it
-    if (node.children.length === 1 && 
-        node.children[0].type === "leaf" && 
-        node.bitmap === 1) {
-      const leaf = node.children[0];
-      const entry = leaf.entries.find(([k, _]) => k === key);
-      return entry ? entry[1] : undefined;
+  /** The hash with its digits reversed, so that comparing two of them compares digit by digit. */
+  private orderOf(hash: bigint): bigint {
+    let order = 0n;
+    const width = BigInt(this.config.bitsPerLevel);
+    for (let depth = 0; depth <= this.maxDepth; depth++) {
+      order = (order << width) | BigInt(this.bits.getIndex(hash, depth));
     }
-
-    const index = this.bitmapOps.getIndex(hash, depth);
-
-    if (!this.bitmapOps.hasBit(node.bitmap, index)) {
-      // No child at this position
-      return undefined;
-    }
-
-    const childIndex = this.bitmapOps.getChildIndex(node.bitmap, index);
-    const child = node.children[childIndex];
-
-    if (child.type === "leaf") {
-      // Search for key in entries
-      const entry = child.entries.find(([k, _]) => k === key);
-      return entry ? entry[1] : undefined;
-    } else {
-      // Navigate to child node
-      const childNode = await this._loadNode(child.cid);
-      return this._getFromNode(childNode, hash, depth + 1, key);
-    }
+    return order;
   }
 
-  /**
-   * Serialize the HAMT for storage
-   */
-  serialise(): Uint8Array {
-    if (!this.rootNode) {
-      // Return empty HAMT structure
-      const emptyRoot = new Map<string, any>([
-        ["bitmap", 0],
-        ["children", []],
-        ["count", 0],
-        ["depth", 0]
-      ]);
-      
-      const structure = new Map<string, any>([
-        ["version", 1],
-        ["config", new Map<string, any>([
-          ["bitsPerLevel", this.config.bitsPerLevel],
-          ["hashFunction", this.config.hashFunction],
-          ["maxInlineEntries", this.config.maxInlineEntries]
-        ])],
-        ["root", emptyRoot]
-      ]);
-      
-      return encodeS5(structure);
+  /** Index of the first entry of an ordered leaf that comes behind `key`. */
+  private firstBehind(entries: TreeEntry[], hash: bigint, key: string): number {
+    const order = this.orderOf(hash);
+    let low = 0;
+    let high = entries.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      const other = this.orderOf(this.hashOf(entries[middle][0]));
+      if (other < order || (other === order && entries[middle][0] <= key)) low = middle + 1;
+      else high = middle;
     }
-
-    // Serialize root node with potential child references
-    const structure = new Map<string, any>([
-      ["version", 1],
-      ["config", new Map<string, any>([
-        ["bitsPerLevel", this.config.bitsPerLevel],
-        ["hashFunction", this.config.hashFunction],
-        ["maxInlineEntries", this.config.maxInlineEntries]
-      ])],
-      ["root", this._prepareNodeForSerialization(this.rootNode)]
-    ]);
-    
-    return encodeS5(structure);
+    return low;
   }
 
-  /**
-   * Prepare a node for serialization (convert child nodes to CID references)
-   */
-  private _prepareNodeForSerialization(node: HAMTNode): Map<string, any> {
-    const children = node.children.map(child => {
+  private async *iterate(
+    node: TreeNode,
+    ahead: number,
+    after?: { key: string; hash: bigint }
+  ): AsyncIterableIterator<TreeEntry> {
+    const from = after ? this.bits.getIndex(after.hash, node.depth) : 0;
+    let at = 0;
+    for (let slot = 0; slot < 1 << this.config.bitsPerLevel; slot++) {
+      if (!this.bits.hasBit(node.bitmap, slot)) continue;
+      const child = node.children[at++];
+      if (slot < from) continue;
+      const rest = slot === from ? after : undefined;
       if (child.type === "node") {
-        return new Map<string, any>([
-          ["type", "node"],
-          ["cid", child.cid]
-        ]);
+        const further = node.children.slice(at).filter((c) => c.type === "node").slice(0, ahead);
+        // A failure shows when that node's turn comes.
+        for (const c of further) if (c.type === "node") this.load(c, node.depth + 1).catch(() => {});
+        yield* this.iterate(await this.load(child, node.depth + 1), ahead, rest);
       } else {
-        // Leaf node
-        const leafEntries = child.entries.map(([k, v]) => {
-          if (k.startsWith("f:")) {
-            // FileRef
-            return [k, new Map<string, any>([
-              ["hash", (v as any).hash],
-              ["size", (v as any).size]
-            ])];
-          } else {
-            // DirRef
-            return [k, new Map<string, any>([
-              ["link", new Map<string, any>([
-                ["type", (v as any).link.type],
-                ["hash", (v as any).link.hash]
-              ])]
-            ])];
-          }
-        });
-        
-        return new Map<string, any>([
-          ["type", "leaf"],
-          ["entries", leafEntries]
-        ]);
+        const start = rest ? this.firstBehind(child.entries, rest.hash, rest.key) : 0;
+        for (let i = start; i < child.entries.length; i++) yield child.entries[i];
       }
+    }
+  }
+
+  // --- stored form ----------------------------------------------------------------------------
+
+  /** The content of a child node; readers who ask at the same moment share one download. */
+  private async load(child: TreeChild & { type: "node" }, depth: number): Promise<TreeNode> {
+    if (child.node) return child.node;
+    child.loading ??= (async () => {
+      try {
+        // A copy of the address: the download path rewrites the first byte of what it is given.
+        const bytes = await this.blobs.downloadBlobAsBytes(child.cid!.slice());
+        child.node = this.decodeNode(decodeS5(bytes), depth);
+        this.deepest = Math.max(this.deepest, depth);
+        return child.node;
+      } finally {
+        child.loading = undefined;
+      }
+    })();
+    return child.loading;
+  }
+
+  /**
+   * Reads what is about to be stored in the way every later reader will. Those readers refuse a
+   * node in which an entry is not where its name leads, and with it the whole folder. So such a
+   * node must never be stored: better one save that fails than a folder that cannot be read.
+   */
+  private checkReadable(decoded: any, node: TreeNode): void {
+    try {
+      const again = this.decodeNode(decoded, node.depth);
+      again.children.forEach((child, at) => {
+        const now = node.children[at];
+        if (child.type !== "leaf" || now.type !== "leaf") return;
+        const same = (key: string, i: number) => key === child.entries[i]?.[0] && key === wellFormed(key);
+        if (!now.entries.every(([key], i) => same(key, i))) throw new Error("a name changes when it is stored");
+      });
+    } catch (e) {
+      throw new Error(
+        `Large folder: the list of entries could not be read again after storing it, so it was not stored (${(e as Error).message})`
+      );
+    }
+  }
+
+  private encodeNode(node: TreeNode): Map<string, any> {
+    const children = node.children.map((child) => {
+      if (child.type === "node") {
+        if (!child.cid || child.node?.changed) {
+          throw new Error("Large folder: the tree has changes that are not stored yet (call commit() first)");
+        }
+        return new Map<string, any>([["type", "node"], ["cid", child.cid]]);
+      }
+      return new Map<string, any>([
+        ["type", "leaf"],
+        ["entries", child.entries.map(([key, value]) => [key, encodeEntry(key, value)])],
+      ]);
     });
-    
     return new Map<string, any>([
       ["bitmap", node.bitmap],
       ["children", children],
       ["count", node.count],
-      ["depth", node.depth]
+      ["depth", node.depth],
     ]);
   }
 
-  /**
-   * Deserialize a HAMT from storage
-   */
-  static async deserialise(
-    data: Uint8Array,
-    api: S5APIInterface
-  ): Promise<HAMT> {
-    const decoded = decodeS5(data) as Map<string, any>;
-    
-    // Extract config from Map
-    const configMap = decoded.get('config') as Map<string, any>;
-    const config = configMap ? {
-      bitsPerLevel: configMap.get('bitsPerLevel'),
-      maxInlineEntries: configMap.get('maxInlineEntries'),
-      hashFunction: configMap.get('hashFunction')
-    } : undefined;
-    
-    const hamt = new HAMT(api, config);
-    await hamt.ensureInitialized();
-    
-    // Reconstruct the root node if it exists
-    const root = decoded.get('root') as Map<string, any>;
-    if (root && root.get('children')) {
-      hamt.rootNode = hamt._reconstructNode(root);
+  /** Refuses whatever this release would not write back as it was: see `checkFields`. */
+  private decodeNode(data: any, depth: number): TreeNode {
+    const { path } = this.blobs;
+    const part = "a part of the list of its entries";
+    checkFields(data, ["bitmap", "children", "count", "depth"], [], part, path);
+    const children = data.get("children");
+    const bitmap = data.get("bitmap");
+    if (
+      !Array.isArray(children) ||
+      typeof bitmap !== "number" ||
+      typeof data.get("count") !== "number" ||
+      this.bits.countBits(bitmap) !== children.length ||
+      data.get("depth") !== depth ||
+      depth > this.maxDepth
+    ) {
+      throw new S5FolderFormatError(`${part} has an unexpected structure`, path);
     }
-    
-    return hamt;
-  }
-
-  /**
-   * Get async iterator for entries
-   */
-  async *entries(): AsyncIterableIterator<[string, FileRef | DirRef]> {
-    if (!this.rootNode) {
-      return;
-    }
-
-    yield* this._iterateNode(this.rootNode);
-  }
-
-  /**
-   * Iterate entries from a specific cursor position
-   */
-  async *entriesFrom(cursor: number[]): AsyncIterableIterator<[string, FileRef | DirRef]> {
-    if (!this.rootNode) {
-      return;
-    }
-
-    yield* this._iterateNodeFrom(this.rootNode, cursor, 0);
-  }
-
-  /**
-   * Recursively iterate through a node
-   */
-  private async *_iterateNode(node: HAMTNode): AsyncIterableIterator<[string, FileRef | DirRef]> {
-    for (let i = 0; i < node.children.length; i++) {
-      const child = node.children[i];
-      
-      if (child.type === "leaf") {
-        for (const entry of child.entries) {
-          yield entry;
+    const slots: number[] = [];
+    for (let slot = 0; slot < 1 << this.config.bitsPerLevel; slot++) if (this.bits.hasBit(bitmap, slot)) slots.push(slot);
+    return {
+      bitmap: bitmap >>> 0,
+      count: data.get("count"),
+      depth,
+      changed: false,
+      children: children.map((child: Map<string, any>, at): TreeChild => {
+        if (child instanceof Map && child.get("type") === "node") {
+          checkFields(child, ["type", "cid"], [], part, path);
+          return { type: "node", cid: child.get("cid") };
         }
-      } else {
-        // Load and iterate child node
-        const childNode = await this._loadNode(child.cid);
-        yield* this._iterateNode(childNode);
-      }
-    }
-  }
-
-  /**
-   * Iterate from a specific cursor position
-   */
-  private async *_iterateNodeFrom(
-    node: HAMTNode,
-    cursor: number[],
-    depth: number
-  ): AsyncIterableIterator<[string, FileRef | DirRef]> {
-    // Special case: if we have a single leaf at index 0
-    if (node.children.length === 1 && 
-        node.children[0].type === "leaf" && 
-        node.bitmap === 1 &&
-        depth === 0) {
-      const leaf = node.children[0];
-      // Skip entries up to and including cursor position
-      const startEntry = cursor.length >= 2 ? cursor[1] + 1 : 0;
-      for (let j = startEntry; j < leaf.entries.length; j++) {
-        yield leaf.entries[j];
-      }
-      return;
-    }
-
-    const startIndex = depth * 2 < cursor.length ? cursor[depth * 2] : 0;
-
-    for (let i = startIndex; i < node.children.length; i++) {
-      const child = node.children[i];
-      
-      if (child.type === "leaf") {
-        let startEntry = 0;
-        
-        // If this is the leaf at cursor position, skip entries
-        if (i === startIndex && depth * 2 + 1 < cursor.length) {
-          startEntry = cursor[depth * 2 + 1] + 1;
-        } else if (i > startIndex) {
-          // For leaves after the cursor position, include all entries
-          startEntry = 0;
+        checkFields(child, ["type", "entries"], [], part, path);
+        if (child.get("type") !== "leaf" || !Array.isArray(child.get("entries"))) {
+          throw new S5FolderFormatError(`${part} has an unexpected structure`, path);
         }
-        
-        for (let j = startEntry; j < child.entries.length; j++) {
-          yield child.entries[j];
-        }
-      } else {
-        // Load and iterate child node
-        const childNode = await this._loadNode(child.cid);
-        
-        if (i === startIndex && depth * 2 + 2 < cursor.length) {
-          // Continue from cursor position in child
-          yield* this._iterateNodeFrom(childNode, cursor, depth + 1);
-        } else {
-          // Iterate entire subtree
-          yield* this._iterateNode(childNode);
-        }
+        const entries = child.get("entries").map((entry: [string, any]): TreeEntry => {
+          const [key, value] = entry;
+          if (entry.length !== 2 || !/^[fd]:/.test(key)) throw new S5FolderFormatError("an entry has an unexpected structure", path);
+          // An entry in the wrong place would be listed but answered with "not there" by name.
+          if (this.bits.getIndex(this.hashOf(key), depth) !== slots[at]) {
+            throw new S5FolderFormatError("an entry is not where its name leads", path);
+          }
+          return [key, decodeEntry(key, value, path)];
+        });
+        return { type: "leaf", entries };
+      }),
+    };
+  }
+}
+
+/**
+ * The address of a stored blob as large folders keep it: 33 bytes, first byte always `1e`. Uploads
+ * and downloads leave `1e` or `1f` there, depending on the path taken; the digest is what counts.
+ */
+export function blobAddress(hash: Uint8Array): Uint8Array {
+  const address = new Uint8Array(33);
+  address[0] = 0x1e;
+  address.set(hash.subarray(hash.length - 32), 1);
+  return address;
+}
+
+/**
+ * One entry, written by the SAME functions as in a small folder. A second encoder is how large
+ * folders came to lose the keys of encrypted files: it had fallen behind.
+ */
+function encodeEntry(key: string, value: FileRef | DirRef): Map<number, any> {
+  return key.startsWith("f:")
+    ? DirV1Serialiser.serialiseFileRef(value as FileRef)
+    : DirV1Serialiser.serialiseDirRef(value as DirRef);
+}
+
+const FILE_FIELDS = Object.values(FILE_REF_KEYS);
+const FOLDER_FIELDS = Object.values(DIR_REF_KEYS);
+
+function decodeEntry(key: string, value: any, path?: string): FileRef | DirRef {
+  const what = "an entry";
+  try {
+    if (!key.startsWith("f:")) {
+      checkFields(value, [DIR_REF_KEYS.LINK], FOLDER_FIELDS, what, path);
+      return DirV1Serialiser.deserialiseDirRef(value);
+    }
+    // An entry can carry its earlier versions, each inside the one after it.
+    for (let version = value; version !== undefined; version = version.get(FILE_REF_KEYS.PREV)) {
+      checkFields(version, [FILE_REF_KEYS.HASH, FILE_REF_KEYS.SIZE], FILE_FIELDS, what, path);
+      const places = version.get(FILE_REF_KEYS.LOCATIONS) ?? [];
+      if (!Array.isArray(places) || !places.every((p) => Array.isArray(p) && p.length === 2)) {
+        throw new S5FolderFormatError(`${what} has an unexpected structure`, path);
       }
     }
-  }
-
-  /**
-   * Get the path to a specific key (for cursor support)
-   */
-  async getPathForKey(key: string): Promise<number[]> {
-    if (!this.rootNode) {
-      return [];
-    }
-
-    await this.ensureInitialized();
-    const hash = await this.hasher.hashKey(key, this.config.hashFunction);
-    const path: number[] = [];
-    
-    const found = await this._findPath(this.rootNode, hash, 0, key, path);
-    return found ? path : [];
-  }
-
-  /**
-   * Find the path to a key
-   */
-  private async _findPath(
-    node: HAMTNode,
-    hash: bigint,
-    depth: number,
-    key: string,
-    path: number[]
-  ): Promise<boolean> {
-    // Special case: if we have a single leaf at index 0, search in it
-    if (node.children.length === 1 && 
-        node.children[0].type === "leaf" && 
-        node.bitmap === 1) {
-      const leaf = node.children[0];
-      const entryIndex = leaf.entries.findIndex(([k, _]) => k === key);
-      if (entryIndex >= 0) {
-        path.push(0); // Child index
-        path.push(entryIndex); // Entry index
-        return true;
-      }
-      return false;
-    }
-
-    const index = this.bitmapOps.getIndex(hash, depth);
-
-    if (!this.bitmapOps.hasBit(node.bitmap, index)) {
-      return false;
-    }
-
-    const childIndex = this.bitmapOps.getChildIndex(node.bitmap, index);
-    path.push(childIndex);
-
-    const child = node.children[childIndex];
-
-    if (child.type === "leaf") {
-      // Find entry index
-      const entryIndex = child.entries.findIndex(([k, _]) => k === key);
-      if (entryIndex >= 0) {
-        path.push(entryIndex);
-        return true;
-      }
-      return false;
-    } else {
-      // Navigate to child node
-      const childNode = await this._loadNode(child.cid);
-      return this._findPath(childNode, hash, depth + 1, key, path);
-    }
-  }
-
-  /**
-   * Get the maximum depth of the tree
-   */
-  async getDepth(): Promise<number> {
-    if (!this.rootNode) {
-      return 0;
-    }
-
-    return this._getMaxDepth(this.rootNode);
-  }
-
-  /**
-   * Recursively find maximum depth
-   */
-  private async _getMaxDepth(node: HAMTNode): Promise<number> {
-    let maxChildDepth = node.depth;
-
-    for (const child of node.children) {
-      if (child.type === "node") {
-        const childNode = await this._loadNode(child.cid);
-        const childDepth = await this._getMaxDepth(childNode);
-        maxChildDepth = Math.max(maxChildDepth, childDepth);
-      }
-    }
-
-    return maxChildDepth;
-  }
-
-  /**
-   * Get the root node (for testing)
-   */
-  getRootNode(): HAMTNode | null {
-    return this.rootNode;
+    return DirV1Serialiser.deserialiseFileRef(value);
+  } catch (e) {
+    if (e instanceof S5FolderFormatError) throw e;
+    // A kind of link or location this release does not know.
+    throw new S5FolderFormatError(`${what} has an unexpected structure (${(e as Error).message})`, path);
   }
 }

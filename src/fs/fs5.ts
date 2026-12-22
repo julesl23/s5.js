@@ -12,9 +12,13 @@ import { createRegistryEntry, RegistryEntry } from "../registry/entry.js";
 import { base64UrlNoPaddingEncode } from "../util/base64.js";
 import { deriveHashInt, deriveHashString } from "../util/derive_hash.js";
 import { DirV1, FileRef, DirRef, DirLink } from "./dirv1/types.js";
-import { DirV1Serialiser } from "./dirv1/serialisation.js";
+import { DirV1Serialiser, MAGIC_LARGE_FOLDER, MAGIC_SMALL_FOLDER } from "./dirv1/serialisation.js";
 import {
   S5DirectoryLoadError,
+  S5FileKeyLostError,
+  S5FolderFormatError,
+  S5InvalidPathError,
+  isS5FolderFormatError,
   as404DirLoadError,
   isS5DirectoryLoadError,
   type RepairResult,
@@ -33,7 +37,10 @@ import {
 } from "./dirv1/types.js";
 import { encodeS5, decodeS5 } from "./dirv1/cbor-config.js";
 import { base64UrlNoPaddingDecode } from "../util/base64.js";
-import { HAMT } from "./hamt/hamt.js";
+import { FolderEntries, isLargeFolder, isLinkLost } from "./large-folder.js";
+import { isStorable } from "./names.js";
+import type { TreeBlobs } from "./hamt/types.js";
+import { formatCID } from "./cid-utils.js";
 import { AsyncMutex } from "../util/async-mutex.js";
 import { isS5RegistryUnavailableError } from "../node/errors.js";
 
@@ -66,6 +73,22 @@ function linkPublicKey(link: DirLink): Uint8Array {
   throw new Error(`Unsupported directory link type: ${(link as { type?: unknown }).type}`);
 }
 
+/**
+ * The path in an `fs5://` address: the text behind the host exactly as it was given, `""` for the
+ * root. It must never be parsed as a URL. That turned `my notes` into `my%20notes`, cut `what?`
+ * and `a#b` down to the path of a DIFFERENT folder, and followed `home/..` into the root.
+ */
+function pathOfUri(uri: string): string {
+  const slash = uri.indexOf("/", uri.indexOf("://") + 3);
+  return slash < 0 ? "" : uri.slice(slash).replace(/^\/+/, "");
+}
+
+/** Nothing new may be called `.` or `..`. What beta.57 created under such a name stays usable. */
+const isDotName = (name: string): boolean => name === "." || name === "..";
+function refuseDotName(name: string): void {
+  if (isDotName(name)) throw new S5InvalidPathError(name);
+}
+
 /** Marker on `getKeySet`'s "not linked by its parent" errors (the message is unchanged). */
 const PATH_NOT_FOUND = "S5_PATH_NOT_FOUND";
 
@@ -83,15 +106,105 @@ function isPathResolutionMiss(e: unknown): boolean {
   return (e as { code?: unknown } | null)?.code === PATH_NOT_FOUND;
 }
 
+/** The content of a file as `get` returns it: bytes as they are, or what they decode to. */
+function decodeContent(data: Uint8Array, mediaType?: string): any {
+  // Check if this is binary data based on media type
+  const isBinaryType =
+    mediaType &&
+    (mediaType === "application/octet-stream" ||
+      mediaType.startsWith("image/") ||
+      mediaType.startsWith("audio/") ||
+      mediaType.startsWith("video/") ||
+      mediaType === "application/zip" ||
+      mediaType === "application/gzip" ||
+      mediaType === "application/x-tar" ||
+      mediaType === "application/x-7z-compressed" ||
+      mediaType === "application/pdf" ||
+      mediaType === "application/x-msdownload");
+
+  // If it's marked as binary, return as-is
+  if (isBinaryType) {
+    return data;
+  }
+
+  // Try to decode the data
+  try {
+    // First try CBOR
+    const decoded = decodeS5(data);
+    // Convert Map to plain object if needed
+    return mapToObject(decoded);
+  } catch {
+    // If CBOR fails, try JSON
+    try {
+      const text = new TextDecoder().decode(data);
+      return JSON.parse(text);
+    } catch {
+      // If JSON fails, check if it's valid UTF-8 text
+      try {
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(data);
+        // Additional check: if the text contains control characters (except tab/newline), treat as binary
+        let hasControlChars = false;
+        for (let i = 0; i < text.length; i++) {
+          const code = text.charCodeAt(i);
+          if (code < 32 && code !== 9 && code !== 10 && code !== 13) {
+            hasControlChars = true;
+            break;
+          }
+        }
+
+        if (hasControlChars) {
+          return data; // Return as binary
+        }
+
+        return text;
+      } catch {
+        // Otherwise return as binary
+        return data;
+      }
+    }
+  }
+}
+
 /**
  * Empty = no inline files, no inline dirs, and NOT sharded. A sharded directory's inline maps
  * are always empty (its entries live in the HAMT), so ignoring sharding made a 1000+ entry
  * directory look empty — deletable, and overwritable by `_createDirectory`. Any sharding
- * header counts, whatever shape it decoded to.
+ * header counts, whatever shape it decoded to. (`_isEmptyForDelete` looks closer.)
  */
 function isDirectoryEmpty(d: DirV1): boolean {
   return d.files.size === 0 && d.dirs.size === 0 && !d.header?.sharding;
 }
+
+/**
+ * Did beta.57 or earlier drop the details of this entry of a LARGE folder? Every ordinary save
+ * stores a time, so an entry without one can only have lost it.
+ */
+function detailsLost(ref: FileRef | DirRef): boolean {
+  return "link" in ref ? ref.ts_seconds === undefined : ref.timestamp === undefined && ref.media_type === undefined;
+}
+
+/**
+ * Is stored content of this length the encrypted form of a file of `size` bytes? Encryption adds
+ * exactly 16 bytes for each 256 KiB begun. This is all that is left to tell an encrypted file that
+ * lost its key from a plain one, so it is asked only about entries that have lost their details.
+ */
+function hasEncryptedLength(stored: number, size: number): boolean {
+  return size > 0 && stored === size + 16 * Math.ceil(size / 262144);
+}
+
+/** A deep copy: what is cached here must not change when an app changes what it was given. */
+function copyOf<T>(value: T): T {
+  if (value instanceof Uint8Array) return new Uint8Array(value) as T;
+  if (Array.isArray(value)) return value.map(copyOf) as T;
+  if (value instanceof Map) return new Map([...value].map(([k, v]) => [k, copyOf(v)])) as T;
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, copyOf(v)])) as T;
+  }
+  return value;
+}
+
+/** Decoded large folders are kept for reading up to this many entries in total. */
+const OPEN_FOLDERS_MAX_ENTRIES = 50_000;
 
 /** Identity of a directory's registry entry, for "did this directory change?" checks. */
 function entryFingerprint(entry: RegistryEntry | undefined): string {
@@ -173,7 +286,7 @@ function getMediaTypeFromExtension(filename: string): string | undefined {
 }
 
 // Helper function to normalize path
-function normalizePath(path: string): string {
+export function normalizePath(path: string): string {
   // Remove leading slashes
   path = path.replace(/^\/+/, "");
   // Replace multiple consecutive slashes with single slash
@@ -246,6 +359,14 @@ export class FS5 {
    */
   private readonly _dirBlobCache = new Map<string, Uint8Array>();
   private _dirBlobCacheBytes = 0;
+  /**
+   * Large folders opened for READING, by the folder they were opened from. That key is complete:
+   * all that is known about the entries follows from it, and a newer version of the folder is
+   * another object. Never used for changes (`_entriesForChange`).
+   */
+  private readonly _openFolders = new Map<DirV1, { entries: Promise<FolderEntries>; count: number }>();
+  /** Which folder a loaded `DirV1` is, so that failures inside its tree can name it. */
+  private readonly _origins = new WeakMap<DirV1, { path?: string; publicKey: string; encrypted: boolean }>();
   private readonly _dirBlobDownloads = new Map<string, Promise<Uint8Array>>();
 
   constructor(
@@ -269,6 +390,19 @@ export class FS5 {
     path: string,
     options?: GetOptions
   ): Promise<any | undefined> {
+    return (await this._read(path, options))?.content;
+  }
+
+  /**
+   * `get`, and whether the file is stored encrypted. Both come from the SAME entry: whoever saves the
+   * content elsewhere (`copyDirectory`) must not learn it from a second look, because another tab
+   * may have replaced the file in between.
+   * @internal
+   */
+  async _read(
+    path: string,
+    options?: GetOptions
+  ): Promise<{ content: any; encrypted: boolean; mediaType?: string } | undefined> {
     const startTime = performance.now();
     path = normalizePath(path);
     debug.fs5(' Path API: GET', {
@@ -296,16 +430,24 @@ export class FS5 {
       return undefined;
     }
 
+    // In a large folder an entry may have lost what it said about the file.
+    const incomplete = isLargeFolder(dir) && detailsLost(fileRef);
+    const mediaType = fileRef.media_type ?? (incomplete ? getMediaTypeFromExtension(fileName) : undefined);
+
     // Check if file is encrypted
     let data: Uint8Array;
-    if (fileRef.extra && fileRef.extra.has('encryption')) {
-      const encryptionMeta = fileRef.extra.get('encryption');
+    const encrypted = !!fileRef.extra?.has('encryption');
+    if (encrypted) {
+      const encryptionMeta = fileRef.extra!.get('encryption');
       // encryptionMeta is a Map after CBOR deserialization
       const algorithm = encryptionMeta instanceof Map ? encryptionMeta.get('algorithm') : encryptionMeta?.algorithm;
       if (algorithm === 'xchacha20-poly1305') {
         // Convert array back to Uint8Array
         const keyData = encryptionMeta instanceof Map ? encryptionMeta.get('key') : encryptionMeta.key;
-        const encryptionKey = new Uint8Array(keyData);
+        const encryptionKey = new Uint8Array(keyData ?? []);
+        if (encryptionKey.length !== 32) {
+          throw new Error(`The file "${path}" is encrypted, but its entry holds no usable key`);
+        }
         // Download and decrypt
         data = await this.downloadAndDecryptBlob(
           fileRef.hash,
@@ -326,69 +468,20 @@ export class FS5 {
       } catch (e) {
         throw as404DirLoadError(e, "file-content blob");
       }
+      if (incomplete && hasEncryptedLength(data.length, Number(fileRef.size))) {
+        throw new S5FileKeyLostError(path, fileRef.hash, formatCID(fileRef.hash), Number(fileRef.size));
+      }
     }
 
     debug.fs5(' Download complete', {
       path: path,
       size: data.length,
-      mediaType: fileRef.media_type,
-      encrypted: !!(fileRef.extra?.has && fileRef.extra.has('encryption'))
+      mediaType: mediaType,
+      encrypted
     });
 
-    // Check if this is binary data based on media type
-    const isBinaryType =
-      fileRef.media_type &&
-      (fileRef.media_type === "application/octet-stream" ||
-        fileRef.media_type.startsWith("image/") ||
-        fileRef.media_type.startsWith("audio/") ||
-        fileRef.media_type.startsWith("video/") ||
-        fileRef.media_type === "application/zip" ||
-        fileRef.media_type === "application/gzip" ||
-        fileRef.media_type === "application/x-tar" ||
-        fileRef.media_type === "application/x-7z-compressed" ||
-        fileRef.media_type === "application/pdf" ||
-        fileRef.media_type === "application/x-msdownload");
-
-    // If it's marked as binary, return as-is
-    if (isBinaryType) {
-      return data;
-    }
-
-    // Try to decode the data
     try {
-      // First try CBOR
-      const decoded = decodeS5(data);
-      // Convert Map to plain object if needed
-      return mapToObject(decoded);
-    } catch {
-      // If CBOR fails, try JSON
-      try {
-        const text = new TextDecoder().decode(data);
-        return JSON.parse(text);
-      } catch {
-        // If JSON fails, check if it's valid UTF-8 text
-        try {
-          const text = new TextDecoder("utf-8", { fatal: true }).decode(data);
-          // Additional check: if the text contains control characters (except tab/newline), treat as binary
-          let hasControlChars = false;
-          for (let i = 0; i < text.length; i++) {
-            const code = text.charCodeAt(i);
-            if (code < 32 && code !== 9 && code !== 10 && code !== 13) {
-              hasControlChars = true;
-              break;
-            }
-          }
-
-          if (hasControlChars) {
-            return data; // Return as binary
-          }
-
-          return text;
-        } catch {
-          // Otherwise return as binary
-          return data;
-        }
-      }
+      return { content: decodeContent(data, mediaType), encrypted, mediaType: fileRef.media_type };
     } finally {
       const duration = performance.now() - startTime;
       debug.fs5(' Performance: GET operation', {
@@ -398,6 +491,30 @@ export class FS5 {
         throughput: data ? ((data.length / 1024) / (duration / 1000)).toFixed(2) + ' KB/s' : 'N/A'
       });
     }
+  }
+
+  /**
+   * Before `put` uploads or creates anything: may this path be used? Under `.`, `..` and names that
+   * change when they are stored nothing new is created, neither the file nor a folder on the way.
+   * What is there already under such a name stays usable.
+   */
+  private async _refuseUnusableNames(folders: string[], fileName: string): Promise<void> {
+    refuseDotName(fileName);
+    for (let i = 0; i < folders.length; i++) {
+      if (!isDotName(folders[i]) && isStorable(folders[i])) continue;
+      try {
+        await this.getKeySet(await this._preprocessLocalPath(folders.slice(0, i + 1).join("/")), { fresh: true });
+      } catch (e) {
+        if (!isPathResolutionMiss(e)) throw e;
+        throw new S5InvalidPathError(folders[i], isDotName(folders[i]) ? undefined : "changes");
+      }
+    }
+    if (isStorable(fileName)) return;
+    const dir = await this._loadDirectory(folders.join("/"), { fresh: true }).catch((e) => {
+      if (!isPathResolutionMiss(e)) throw e;
+    });
+    if (!dir) throw new S5InvalidPathError(fileName, "changes");
+    await (await this._entriesOf(dir)).keyToSave(`f:${fileName}`);
   }
 
   /**
@@ -424,6 +541,8 @@ export class FS5 {
     const fileName = segments[segments.length - 1];
     const dirPath = segments.slice(0, -1).join("/") || "";
     dbg('FS5', 'put', 'Path parsed', { fileName, dirPath, segments });
+
+    await this._refuseUnusableNames(segments.slice(0, -1), fileName);
 
     // Handle null/undefined data
     if (data === null || data === undefined) {
@@ -543,26 +662,9 @@ export class FS5 {
         };
       }
 
-      // Check if directory is sharded
-      if (dir.header.sharding?.root?.cid) {
-        // Load HAMT, insert, and save
-        const hamtData = await this._downloadHamtRoot(dir.header.sharding.root.cid);
-        const hamt = await HAMT.deserialise(hamtData, this.api);
-
-        await hamt.insert(`f:${fileName}`, fileRef);
-
-        // Save updated HAMT
-        const newHamtData = hamt.serialise();
-        const { hash } = await this.api.uploadBlob(new Blob([newHamtData as BlobPart]));
-        dir.header.sharding.root.cid = hash;
-        dir.header.sharding.root.totalEntries++;
-      } else {
-        // Regular directory - add file and check if sharding needed
-        dir.files.set(fileName, fileRef);
-
-        // Check if we need to convert to sharded
-        await this._checkAndConvertToSharded(dir);
-      }
+      const entries = await this._entriesForChange(dir, writeKey);
+      await entries.set(`f:${fileName}`, fileRef);
+      await entries.store();
 
       return dir;
     });
@@ -594,32 +696,16 @@ export class FS5 {
       const dir = await this._loadDirectory("", { fresh });
       if (!dir) return undefined;
 
-      const oldestTimestamp = this._getOldestTimestamp(dir);
-      const newestTimestamp = this._getNewestTimestamp(dir);
-
       debug.fs5(' Path API: METADATA', {
         path: 'root',
         type: 'directory',
-        sharded: !!dir.header.sharding,
-        entries: dir.header.sharding?.root?.totalEntries || (dir.files.size + dir.dirs.size)
+        sharded: isLargeFolder(dir)
       });
 
       return {
         type: "directory",
         name: "root",
-        fileCount: dir.header.sharding?.root?.totalEntries
-          ? Math.floor(dir.header.sharding.root.totalEntries) // Approximate split
-          : dir.files.size,
-        directoryCount: dir.header.sharding?.root?.totalEntries
-          ? Math.floor(dir.header.sharding.root.totalEntries) // Approximate split
-          : dir.dirs.size,
-        sharding: dir.header.sharding,
-        created: oldestTimestamp
-          ? new Date(oldestTimestamp * 1000).toISOString()
-          : undefined,
-        modified: newestTimestamp
-          ? new Date(newestTimestamp * 1000).toISOString()
-          : undefined,
+        ...(await this._describeFolder(dir)),
       };
     }
 
@@ -634,6 +720,10 @@ export class FS5 {
     const fileRef = await this._getFileFromDirectory(parentDir, itemName);
     if (fileRef) {
       const metadata = this._extractFileMetadata(fileRef);
+      if (isLargeFolder(parentDir) && detailsLost(fileRef)) {
+        metadata.mediaType = getMediaTypeFromExtension(itemName) ?? metadata.mediaType;
+        metadata.detailsLost = true;
+      }
       return {
         type: "file",
         name: itemName,
@@ -648,27 +738,12 @@ export class FS5 {
       const dir = await this._loadDirectory(segments.join("/"), { fresh });
       if (!dir) return undefined;
 
-      const oldestTimestamp = this._getOldestTimestamp(dir);
-      const newestTimestamp = this._getNewestTimestamp(dir);
-      const dirMetadata = this._extractDirMetadata(dirRef);
-
       return {
         type: "directory",
         name: itemName,
-        fileCount: dir.header.sharding?.root?.totalEntries
-          ? Math.floor(dir.header.sharding.root.totalEntries) // Approximate split
-          : dir.files.size,
-        directoryCount: dir.header.sharding?.root?.totalEntries
-          ? Math.floor(dir.header.sharding.root.totalEntries) // Approximate split
-          : dir.dirs.size,
-        sharding: dir.header.sharding,
-        created: oldestTimestamp
-          ? new Date(oldestTimestamp * 1000).toISOString()
-          : undefined,
-        modified: newestTimestamp
-          ? new Date(newestTimestamp * 1000).toISOString()
-          : undefined,
-        ...dirMetadata,
+        ...(await this._describeFolder(dir)),
+        ...this._extractDirMetadata(dirRef),
+        ...(isLargeFolder(parentDir) && detailsLost(dirRef) ? { detailsLost: true } : {}),
       };
     }
 
@@ -695,90 +770,43 @@ export class FS5 {
     const itemName = segments[segments.length - 1];
     const parentPath = segments.slice(0, -1).join("/") || "";
 
+    // The answer belongs to the attempt that counted. When a save is refused because another tab
+    // was first, the function below runs again on the newer folder and starts from `false`; and if
+    // the folder itself is gone by then, it does not run again, so that is reported separately.
     let deleted = false;
 
     // createParents: false — deleting something under a missing directory deletes nothing,
     // so it must write nothing (it used to create the missing parents on the way).
     await this._updateDirectory(parentPath, async (dir, writeKey) => {
+      deleted = false;
       if (!dir) {
         return undefined; // Parent doesn't exist
       }
 
-      // Check if directory is sharded
-      if (dir.header.sharding?.root?.cid) {
-        // Load HAMT
-        const hamtData = await this._downloadHamtRoot(dir.header.sharding.root.cid);
-        const hamt = await HAMT.deserialise(hamtData, this.api);
-
-        // Try to delete as file first
-        const fileKey = `f:${itemName}`;
-        const fileRef = await hamt.get(fileKey);
-        if (fileRef) {
-          deleted = await hamt.delete(fileKey);
-          if (deleted) {
-            // Save updated HAMT
-            const newHamtData = hamt.serialise();
-            const { hash } = await this.api.uploadBlob(new Blob([newHamtData as BlobPart]));
-            dir.header.sharding.root.cid = hash;
-            dir.header.sharding.root.totalEntries--;
-          }
-          return dir;
-        }
-
-        // Try to delete as directory
-        const dirKey = `d:${itemName}`;
-        const dirRef = await hamt.get(dirKey);
-        if (dirRef) {
-          // Check if directory is empty — fresh, through the link we already hold: the path
-          // resolver is not HAMT-aware and cannot address a child of a sharded directory.
-          if (await this._isLinkedDirectoryEmpty(dirRef as DirRef, segments.join("/"))) {
-            deleted = await hamt.delete(dirKey);
-            if (deleted) {
-              // Save updated HAMT
-              const newHamtData = hamt.serialise();
-              const { hash } = await this.api.uploadBlob(
-                new Blob([newHamtData as BlobPart])
-              );
-              dir.header.sharding.root.cid = hash;
-              dir.header.sharding.root.totalEntries--;
-            }
-            return dir;
-          }
-        }
+      const entries = await this._entriesForChange(dir, writeKey);
+      const fileKey = `f:${itemName}`;
+      const dirKey = `d:${itemName}`;
+      let key: string | undefined;
+      if (await entries.get(fileKey)) {
+        key = fileKey;
       } else {
-        // Regular directory handling
-        // Check if it's a file
-        if (dir.files.has(itemName)) {
-          dir.files.delete(itemName);
-          deleted = true;
-          debug.fs5(' Delete complete', {
-            path: path,
-            type: 'file',
-            deleted: true
-          });
-          return dir;
-        }
-
-        // Check if it's a directory
-        if (dir.dirs.has(itemName)) {
-          // Check if directory is empty — FRESH (another tab may have just added a child),
-          // and sharding-aware (a sharded directory's inline maps are always empty).
-          const targetDir = await this._loadDirectory(segments.join("/"), { fresh: true });
-          if (targetDir && isDirectoryEmpty(targetDir)) {
-            dir.dirs.delete(itemName);
-            deleted = true;
-            debug.fs5(' Delete complete', {
-              path: path,
-              type: 'directory',
-              deleted: true
-            });
-            return dir;
-          }
-        }
+        // A directory only if it is empty.
+        if ((await entries.get(dirKey)) && (await this._isEmptyForDelete(segments.join("/")))) key = dirKey;
+      }
+      if (key) {
+        await entries.remove(key);
+        await entries.store();
+        deleted = true;
+        debug.fs5(' Delete complete', {
+          path: path,
+          type: key === fileKey ? 'file' : 'directory',
+          deleted: true
+        });
+        return dir;
       }
 
       return undefined; // No changes
-    }, { createParents: false });
+    }, { createParents: false, onParentMissing: () => { deleted = false; } });
 
     return deleted;
   }
@@ -801,30 +829,11 @@ export class FS5 {
 
     debug.fs5(' Path API: LIST', {
       path: path,
-      isSharded: !!(dir.header.sharding?.root?.cid),
+      isSharded: isLargeFolder(dir),
       withCursor: !!options?.cursor,
-      limit: options?.limit,
-      totalEntries: dir.header.sharding?.root?.totalEntries || (dir.files.size + dir.dirs.size)
+      limit: options?.limit
     });
 
-    // Check if this is a sharded directory
-    if (dir.header.sharding?.root?.cid) {
-      // Use HAMT-based listing
-      const hamtData = await this._downloadHamtRoot(dir.header.sharding.root.cid);
-      const hamt = await HAMT.deserialise(hamtData, this.api);
-
-      let count = 0;
-      for await (const item of this._listWithHAMT(hamt, options?.cursor)) {
-        yield item;
-        count++;
-        if (options?.limit && count >= options.limit) {
-          break;
-        }
-      }
-      return;
-    }
-
-    // Regular directory listing
     // Parse cursor if provided
     let startPosition: CursorData | undefined;
     if (options?.cursor !== undefined) {
@@ -833,6 +842,24 @@ export class FS5 {
       } catch (e) {
         throw new Error(`Invalid cursor: ${e}`);
       }
+    }
+
+    // Large and small folders have different orders. A cursor from the other kind (the folder has
+    // crossed 1,000 entries between two pages) cannot be continued: start again. Entries are then
+    // seen twice, but none is left out.
+    const large = isLargeFolder(dir);
+    if (!!startPosition?.path !== large) startPosition = undefined;
+
+    if (large) {
+      const entries = await this._entriesOf(dir);
+      const after = startPosition && `${startPosition.type === "file" ? "f" : "d"}:${startPosition.position}`;
+      let count = 0;
+      // Whoever sets no limit wants everything: load the next parts of the tree meanwhile.
+      for await (const [key, ref] of entries.entries(after, options?.limit ? 0 : 3)) {
+        yield this._listResult(key.slice(2), ref, true);
+        if (options?.limit && ++count >= options.limit) return;
+      }
+      return;
     }
 
     // Collect all items for consistent ordering
@@ -884,31 +911,34 @@ export class FS5 {
       }
 
       const item = allItems[i];
-      const result: ListResult = {
-        name: item.name,
-        type: item.type,
-        cursor: this._encodeCursor({
-          position: item.name,
-          type: item.type,
-          timestamp: Date.now(),
-        }),
-      };
-
-      if (item.type === "file") {
-        result.size = Number(item.data.size);
-        result.mediaType = item.data.media_type;
-        result.timestamp = item.data.timestamp
-          ? item.data.timestamp * 1000
-          : undefined; // Convert to milliseconds
-      } else {
-        result.timestamp = item.data.ts_seconds
-          ? item.data.ts_seconds * 1000
-          : undefined; // Convert to milliseconds
-      }
-
-      yield result;
+      yield this._listResult(item.name, item.data, false);
       count++;
     }
+  }
+
+  /** An entry as `list` reports it; the same for small and large folders. */
+  private _listResult(name: string, ref: FileRef | DirRef, large: boolean): ListResult {
+    const type = "link" in ref ? "directory" : "file";
+    const seconds = "link" in ref ? ref.ts_seconds : ref.timestamp;
+    const result: ListResult = {
+      name,
+      type,
+      cursor: this._encodeCursor({
+        position: name,
+        type,
+        ...(large ? { path: [] } : { timestamp: Date.now() }),
+      }),
+    };
+    if (!("link" in ref)) {
+      result.size = Number(ref.size);
+      result.mediaType = ref.media_type;
+    }
+    result.timestamp = seconds ? seconds * 1000 : undefined; // Convert to milliseconds
+    if (large && detailsLost(ref)) {
+      if (type === "file") result.mediaType = getMediaTypeFromExtension(name) ?? "application/octet-stream";
+      result.detailsLost = true;
+    }
+    return result;
   }
 
   public async uploadBlobWithoutEncryption(
@@ -1103,6 +1133,7 @@ export class FS5 {
   async createDirectory(path: string, name: string): Promise<DirRef> {
     dbg('DIRECTORY', 'createDirectory', 'ENTER', { path, name });
     // TODO validateFileSystemEntityName(name);
+    refuseDotName(name);
 
     let dirReference: DirRef | undefined;
 
@@ -1112,57 +1143,17 @@ export class FS5 {
     const res = await this.runTransactionOnDirectory(
       preprocessedPath,
       async (dir, writeKey) => {
-        dbg('DIRECTORY', 'createDirectory', 'Transaction callback', {
-          isSharded: !!dir.header.sharding?.root?.cid,
-          existingDirs: Array.from(dir.dirs.keys())
-        });
-
-        // Check if directory is sharded
-        if (dir.header.sharding?.root?.cid) {
-          dbg('DIRECTORY', 'createDirectory', 'Loading HAMT for sharded directory...');
-          // Load HAMT
-          const hamtData = await this._downloadHamtRoot(dir.header.sharding.root.cid);
-          const hamt = await HAMT.deserialise(hamtData, this.api);
-
-          // Check if already exists
-          const existingDir = await hamt.get(`d:${name}`);
-          if (existingDir) {
-            dbgError('DIRECTORY', 'createDirectory', 'Subdirectory already exists in HAMT', new Error(`name: ${name}`));
-            throw new Error(
-              "Directory already contains a subdirectory with the same name"
-            );
-          }
-
-          // Create new directory and add to HAMT
-          dbg('DIRECTORY', 'createDirectory', 'Creating subdirectory (sharded)', { name });
-          const newDir = await this._createDirectory(name, writeKey);
-          await hamt.insert(`d:${name}`, newDir);
-
-          // Save updated HAMT
-          const newHamtData = hamt.serialise();
-          const { hash } = await this.api.uploadBlob(new Blob([newHamtData as BlobPart]));
-          dir.header.sharding.root.cid = hash;
-          dir.header.sharding.root.totalEntries++;
-
-          dirReference = newDir;
-          dbg('DIRECTORY', 'createDirectory', 'Subdirectory created in HAMT', { name });
-        } else {
-          // Regular directory
-          if (dir.dirs.has(name)) {
-            dbgError('DIRECTORY', 'createDirectory', 'Subdirectory already exists', new Error(`name: ${name}`));
-            throw new Error(
-              "Directory already contains a subdirectory with the same name"
-            );
-          }
-          dbg('DIRECTORY', 'createDirectory', 'Creating subdirectory (regular)', { name });
-          const newDir = await this._createDirectory(name, writeKey);
-          dir.dirs.set(name, newDir);
-          dirReference = newDir;
-
-          // Check if we need to convert to sharded
-          await this._checkAndConvertToSharded(dir);
-          dbg('DIRECTORY', 'createDirectory', 'Subdirectory created', { name, totalDirs: dir.dirs.size });
+        const entries = await this._entriesForChange(dir, writeKey);
+        if (await entries.get(`d:${name}`)) {
+          dbgError('DIRECTORY', 'createDirectory', 'Subdirectory already exists', new Error(`name: ${name}`));
+          throw new Error(
+            "Directory already contains a subdirectory with the same name"
+          );
         }
+        await entries.keyToSave(`d:${name}`);
+        dirReference = await this._createDirectory(name, writeKey);
+        await entries.set(`d:${name}`, dirReference);
+        await entries.store();
         return dir;
       }
     );
@@ -1178,13 +1169,16 @@ export class FS5 {
     mediaType?: string
   ): Promise<FileRef> {
     // TODO validateFileSystemEntityName(name);
+    refuseDotName(fileName);
 
     let fileReference: FileRef | undefined;
 
     const res = await this.runTransactionOnDirectory(
       await this._preprocessLocalPath(directoryPath),
-      async (dir, _) => {
-        if (dir.files.has(fileName)) {
+      async (dir, writeKey) => {
+        const entries = await this._entriesForChange(dir, writeKey);
+        await entries.keyToSave(`f:${fileName}`);
+        if (await entries.get(`f:${fileName}`)) {
           throw new Error("Directory already contains a file with the same name");
         }
         const file: FileRef = {
@@ -1193,7 +1187,8 @@ export class FS5 {
           media_type: mediaType,
           timestamp: fileVersion.ts,
         };
-        dir.files.set(fileName, file);
+        await entries.set(`f:${fileName}`, file);
+        await entries.store();
         fileReference = file;
 
         return dir;
@@ -1243,6 +1238,15 @@ export class FS5 {
         hasEncryptionKey: !!ks.encryptionKey,
         publicKey: ks.publicKey
       });
+      // What is saved here is signed with this key, and it arrives only at the address that belongs
+      // to it. If the folder above names another address, the save would be reported as done and lost.
+      const kp = await this.api.crypto.newKeyPairEd25519(ks.writeKey);
+      if (bytesToHex(kp.publicKey.subarray(-32)) !== bytesToHex(ks.publicKey.subarray(-32))) {
+        throw new Error(
+          `Missing write access for the folder "${this._pathLabelFromUri(uri)}": its address does not follow from ` +
+            "its name. It was linked from elsewhere, or its name was changed when it was stored. Nothing was saved."
+        );
+      }
 
       // Re-fetch directory metadata on each attempt to get current revision
       let dir: { directory: DirV1; entry?: RegistryEntry } | undefined;
@@ -1310,6 +1314,12 @@ export class FS5 {
           dirCount: transactionRes.dirs?.size
         });
 
+        // Entries in a tree are only ever stored in the new form. Everything that changes a folder
+        // goes through `FolderEntries.store()`, which sees to that.
+        if (isLargeFolder(transactionRes) && transactionRes.magic === MAGIC_SMALL_FOLDER) {
+          throw new Error("Internal error: a large folder was changed without storing its entries");
+        }
+
         // TODO Make sure this is secure
         dbg('DIRECTORY', 'runTransactionOnDirectory', 'Serializing directory...');
         const serialized = DirV1Serialiser.serialise(transactionRes);
@@ -1332,7 +1342,6 @@ export class FS5 {
         const cid = await this.api.uploadBlob(new Blob([newBytes as BlobPart]));
         dbg('UPLOAD', 'runTransactionOnDirectory', 'Upload complete', { cidHash: cid.hash });
 
-        const kp = await this.api.crypto.newKeyPairEd25519(ks.writeKey!);
         const revisionToUse = (dir?.entry?.revision ?? 0) + 1;
 
         dbg('REGISTRY', 'runTransactionOnDirectory', 'Creating registry entry', {
@@ -1468,12 +1477,8 @@ export class FS5 {
 
     const rootExists = rootMeta?.entry !== undefined;
     const dir = rootMeta?.directory;
-    // HAMT-aware presence check: in normal usage the root holds only home/archive
-    // (the path API confines writes to home/ and archive/), so it is never sharded
-    // and this resolves from the inline map with no extra I/O. But if the root were
-    // ever sharded, reading the inline map directly would miss home/archive (they'd
-    // live in the HAMT) and misclassify a healthy root as incomplete — so resolve
-    // through _getDirectoryFromDirectory, which checks the HAMT when present.
+    // Through _getDirectoryFromDirectory, which also looks into a large folder: reading the
+    // inline map directly would misclassify a healthy large root as incomplete.
     const hasHome = dir ? !!(await this._getDirectoryFromDirectory(dir, "home"))?.link : false;
     const hasArchive = dir ? !!(await this._getDirectoryFromDirectory(dir, "archive"))?.link : false;
 
@@ -1509,14 +1514,17 @@ export class FS5 {
       rootUri,
       async (d, writeKey) => {
         let hasChanges = false;
+        const entries = await this._entriesForChange(d, writeKey);
         for (const name of ["home", "archive"]) {
-          const existingRef = d.dirs.get(name);
+          const existingRef = (await entries.get(`d:${name}`)) as DirRef | undefined;
           if (!existingRef || !existingRef.link) {
-            d.dirs.set(name, await this._createDirectory(name, writeKey));
+            await entries.set(`d:${name}`, await this._createDirectory(name, writeKey));
             hasChanges = true;
           }
         }
-        return hasChanges ? d : undefined;
+        if (!hasChanges) return undefined;
+        await entries.store();
+        return d;
       }
     );
     if (res.type === DirectoryTransactionResultType.Error) {
@@ -1588,7 +1596,12 @@ export class FS5 {
         meta = null;
       }
       if (meta !== null) {
-        const reason = meta === undefined ? "absent" : "loadable";
+        const reason =
+          meta === undefined
+            ? "absent"
+            : (await this._areEntriesStored(meta.directory))
+              ? "loadable"
+              : "entries-unavailable";
         dbg('DIRECTORY', 'repairDirectory', 'Nothing to repair', { path: logical, reason });
         return { repaired: false, reason, path: logical, publicKey };
       }
@@ -1652,6 +1665,23 @@ export class FS5 {
   }
 
   /**
+   * Does the network still have the whole list of this folder's entries? (Only a large folder keeps
+   * it in blobs of its own.) Part of `repairDirectory`: the answer "loadable" would be wrong for a
+   * folder that cannot be read. It is not rebuilt: that would lose the entries that are there.
+   */
+  private async _areEntriesStored(dir: DirV1): Promise<boolean> {
+    if (!isLargeFolder(dir)) return true;
+    try {
+      const entries = await FolderEntries.open(dir, this._treeBlobs(dir, true));
+      for await (const _ of entries.entries(undefined, 3)) void _;
+      return true;
+    } catch (e) {
+      if (isS5DirectoryLoadError(e) && (e.reason === "blob-unavailable" || e.reason === "blob-not-found")) return false;
+      throw e;
+    }
+  }
+
+  /**
    * Keyset for a path derived purely from the identity's root write key — no reads.
    *
    * `getKeySet` resolves a child's public key by READING its parent, so it cannot
@@ -1681,15 +1711,14 @@ export class FS5 {
   private async _pathIsDerivable(logical: string, ks: KeySet): Promise<boolean> {
     const segments = logical.split("/");
     const name = segments.pop()!;
-    let parentDir: DirV1 | undefined;
+    let ref: DirRef | undefined;
     try {
       // Fresh: this read gates a WRITE (the repair), so it must not trust a cached parent.
-      parentDir = await this._loadDirectory(segments.join("/"), { fresh: true });
+      const parentDir = await this._loadDirectory(segments.join("/"), { fresh: true });
+      ref = parentDir && (await this._getDirectoryFromDirectory(parentDir, name));
     } catch {
-      return true; // parent unloadable — the derivation stands alone
+      return true; // parent unloadable, or the part of a large one with this name: the derivation stands alone
     }
-    if (!parentDir) return true;
-    const ref = await this._getDirectoryFromDirectory(parentDir, name);
     if (!ref || ref.link.type !== "mutable_registry_ed25519" || !ref.link.publicKey) {
       return true;
     }
@@ -1765,7 +1794,8 @@ export class FS5 {
           };
         }
       }
-      if (e instanceof S5DirectoryLoadError) throw e;
+      // Typed already, or certain not to change (a form this version cannot read): pass it on.
+      if (isS5DirectoryLoadError(e) || isS5FolderFormatError(e)) throw e;
       throw new S5DirectoryLoadError(
         `Cannot verify the existing directory '${name}' before (re)creating it; ` +
         `refusing to overwrite to avoid orphaning data.`,
@@ -1855,8 +1885,8 @@ export class FS5 {
    * another tab may have just changed.
    */
   private async getKeySet(uri: string, opts?: { fresh?: boolean }): Promise<KeySet> {
-    const url = new URL(uri);
-    if (url.pathname.length < 2) {
+    if (pathOfUri(uri) === "") {
+      const url = new URL(uri);
       const cid = Multibase.decodeString(url.host);
       if (cid[0] != CID_TYPE_FS5_DIRECTORY)
         throw new Error("Invalid FS5 URI format");
@@ -1911,18 +1941,26 @@ export class FS5 {
       throw pathNotFound(`Parent Directory of "${uri}" does not exist`);
     }
 
-    const dir = parentDirectory.directory.dirs.get(lastPathSegment);
+    const dir = await this._getDirectoryFromDirectory(parentDirectory.directory, lastPathSegment);
     if (dir == undefined) {
       throw pathNotFound(`Directory "${uri}" does not exist`);
     }
     let writeKey: Uint8Array | undefined;
-    const publicKey = linkPublicKey(dir.link);
     // Derive write key from parent's write key if available (mutable links only)
     if (dir.link.type === "mutable_registry_ed25519" && parentKeySet.writeKey) {
       writeKey = await this._deriveWriteKeyForChildDirectory(
         parentKeySet.writeKey,
         lastPathSegment
       );
+    }
+    let publicKey: Uint8Array;
+    if (!isLinkLost(dir)) {
+      publicKey = linkPublicKey(dir.link);
+    } else if (writeKey) {
+      // The address of a subfolder follows from its write key, so its owner does not need the link.
+      publicKey = await this._addressOfChild(parentKeySet.writeKey!, lastPathSegment);
+    } else {
+      throw this._linkLost(lastPathSegment, this._pathLabelFromUri(uri));
     }
 
     const ks = {
@@ -1936,16 +1974,11 @@ export class FS5 {
 
   /**
    * Logical path label for an `fs5://` write URI, used to attribute directory-load
-   * failures (`S5DirectoryLoadError.path`) to the directory that actually failed.
-   * The root URI carries no pathname, so it labels as `""` — the same string
-   * `repairDirectory("")` takes.
+   * failures (`S5DirectoryLoadError.path`) to the directory that actually failed: the path
+   * the app used, so that `repairDirectory(err.path)` works for every name. The root is `""`.
    */
   private _pathLabelFromUri(uri: string): string {
-    try {
-      return new URL(uri).pathname.replace(/^\/+/, "");
-    } catch {
-      return "";
-    }
+    return pathOfUri(uri);
   }
 
   private async _preprocessLocalPath(path: string): Promise<string> {
@@ -2012,20 +2045,112 @@ export class FS5 {
   }
 
   /**
-   * Download a HAMT shard-root blob, re-typing a 404 as a retryable
-   * S5DirectoryLoadError (the shard root is a SEPARATE blob from the directory
-   * metadata, so Layer B's metadata-404 typing does not cover it). Without this,
-   * a transient 404 of a sharded directory's HAMT blob throws a plain Error that
-   * the walker treats as "skip/empty" — silently dropping a large subtree from
-   * walk/count/copyDirectory/deleteDirectory. Internal HAMT node loads are typed
-   * the same way in `HAMT._loadNode`.
+   * Where the tree of a large folder keeps its blobs. A failed download becomes the same typed
+   * error as a folder blob that cannot be loaded, with the folder's path: a tree that is only
+   * partly there must never pass for a folder with fewer entries.
    */
-  private async _downloadHamtRoot(cid: Uint8Array): Promise<Uint8Array> {
-    try {
-      return await this.api.downloadBlobAsBytes(cid);
-    } catch (e) {
-      throw as404DirLoadError(e, "HAMT shard-root blob");
+  private _treeBlobs(dir: DirV1, bypassCache?: boolean): TreeBlobs {
+    const origin = this._origins.get(dir);
+    return {
+      path: origin?.path,
+      encrypted: origin?.encrypted,
+      uploadBlob: (blob) => this.api.uploadBlob(blob),
+      downloadBlobAsBytes: async (hash) => {
+        try {
+          return await this._downloadDirectoryBlob(hash, bypassCache);
+        } catch (e) {
+          throw as404DirLoadError(e, "Part of the list of a large folder's entries", origin);
+        }
+      },
+    };
+  }
+
+  /** The entries of a folder, for reading. Large folders that were opened are kept for a while. */
+  private _entriesOf(dir: DirV1): Promise<FolderEntries> {
+    if (!isLargeFolder(dir)) return FolderEntries.open(dir, this.api);
+    let open = this._openFolders.get(dir);
+    if (!open) {
+      open = { entries: FolderEntries.open(dir, this._treeBlobs(dir)), count: 0 };
+      const opened = open;
+      open.entries.then(
+        (entries) => {
+          // One that could only be read in part is not kept: the rest may be back in a moment.
+          if (entries.isIncomplete) this._openFolders.delete(dir);
+          else opened.count = entries.count;
+          this._trimOpenFolders();
+        },
+        () => this._openFolders.delete(dir)
+      );
     }
+    this._openFolders.delete(dir); // most recently used goes last
+    this._openFolders.set(dir, open);
+    return open.entries;
+  }
+
+  private _trimOpenFolders(): void {
+    let total = 0;
+    for (const { count } of this._openFolders.values()) total += count;
+    for (const [dir, { count }] of this._openFolders) {
+      if (total <= OPEN_FOLDERS_MAX_ENTRIES || this._openFolders.size === 1) return;
+      this._openFolders.delete(dir);
+      total -= count;
+    }
+  }
+
+  /**
+   * The entries of a folder that is about to be changed. `writeKey` is the folder's own; with it
+   * the addresses of subfolders that beta.57 and earlier dropped are worked out again.
+   */
+  private _entriesForChange(dir: DirV1, writeKey: Uint8Array): Promise<FolderEntries> {
+    return FolderEntries.open(dir, this._treeBlobs(dir), async (name) => (await this._addressOfChild(writeKey, name)).slice(1));
+  }
+
+  /**
+   * The address of a subfolder whose link was dropped: it follows from the name it was created
+   * with. Where half an emoji in that name was stored as `���`, it is that of the name with `�`.
+   * There is a folder at only one of them, so that is looked up; otherwise the wrong address would
+   * be stored, and the folder could not be reached any more.
+   */
+  private async _addressOfChild(parentWriteKey: Uint8Array, name: string): Promise<Uint8Array> {
+    const addressOf = async (n: string) =>
+      (await this.api.crypto.newKeyPairEd25519(await this._deriveWriteKeyForChildDirectory(parentWriteKey, n))).publicKey;
+    const address = await addressOf(name);
+    const before = name.replace(/\ufffd{3}/g, "\ufffd");
+    if (before === name || (await this.api.registryGet(address, { requireAnswer: true }))) return address;
+    const other = await addressOf(before);
+    return (await this.api.registryGet(other, { requireAnswer: true })) ? other : address;
+  }
+
+  private _linkLost(name: string, path?: string): S5DirectoryLoadError {
+    return new S5DirectoryLoadError(
+      `The subfolder "${name}" is there, but its address was lost when the folder above it reached ` +
+        `1,000 entries under an earlier release (beta.57 or before). The next save to that folder by ` +
+        `its owner's updated app restores the address.`,
+      { retryable: false, reason: "link-lost", path }
+    );
+  }
+
+  /** What `getMetadata` says about a folder as a whole. */
+  private async _describeFolder(dir: DirV1): Promise<Record<string, any>> {
+    const oldestTimestamp = this._getOldestTimestamp(dir);
+    const newestTimestamp = this._getNewestTimestamp(dir);
+    const root = dir.header.sharding?.root;
+    const { fileCount, directoryCount, savesMayBeLost } =
+      dir.magic === MAGIC_LARGE_FOLDER && root?.fileCount !== undefined
+        ? { ...root, fileCount: root.fileCount, directoryCount: root.totalEntries - root.fileCount }
+        : await this._entriesOf(dir);
+    return {
+      fileCount,
+      directoryCount,
+      sharding: copyOf(dir.header.sharding),
+      created: oldestTimestamp
+        ? new Date(oldestTimestamp * 1000).toISOString()
+        : undefined,
+      modified: newestTimestamp
+        ? new Date(newestTimestamp * 1000).toISOString()
+        : undefined,
+      ...(savesMayBeLost ? { savesMayBeLost: true } : {}),
+    };
   }
 
   /**
@@ -2174,7 +2299,7 @@ export class FS5 {
         ks.encryptionKey!,
         this.api.crypto
       );
-      const directory = DirV1Serialiser.deserialise(decryptedMetadataBytes);
+      const directory = this._decodeFolder(decryptedMetadataBytes, ks, opts?.path);
       dbg('FS5', '_getDirectoryMetadata', 'SUCCESS (encrypted)', {
         fileCount: directory.files?.size,
         dirCount: directory.dirs?.size,
@@ -2182,13 +2307,23 @@ export class FS5 {
       });
       return { directory, entry, cacheable: true };
     } else {
-      const directory = DirV1Serialiser.deserialise(metadataBytes);
+      const directory = this._decodeFolder(metadataBytes, ks, opts?.path);
       dbg('FS5', '_getDirectoryMetadata', 'SUCCESS (unencrypted)', {
         fileCount: directory.files?.size,
         dirCount: directory.dirs?.size,
         entryRevision: entry?.revision
       });
       return { directory, entry, cacheable: true };
+    }
+  }
+
+  private _decodeFolder(bytes: Uint8Array, ks: KeySet, path?: string): DirV1 {
+    try {
+      const directory = DirV1Serialiser.deserialise(bytes);
+      this._origins.set(directory, { path, publicKey: bytesToHex(ks.publicKey), encrypted: ks.encryptionKey !== undefined });
+      return directory;
+    } catch (e) {
+      throw isS5FolderFormatError(e) ? new S5FolderFormatError(e.detail, path) : e;
     }
   }
 
@@ -2289,9 +2424,14 @@ export class FS5 {
     ks: KeySet,
     opts?: { path?: string; requireEntry?: boolean }
   ): Promise<{ directory: DirV1; entry?: RegistryEntry } | undefined> {
-    if (!opts?.requireEntry) return promise;
     return promise.then((res) => {
-      if (res !== undefined) return res;
+      if (res !== undefined) {
+        // A cached folder may have been loaded by a reader who did not know its path.
+        const origin = this._origins.get(res.directory);
+        if (origin && opts?.path !== undefined) origin.path = opts.path;
+        return res;
+      }
+      if (!opts?.requireEntry) return undefined;
       // Wording: must not read as certain absence (`does not exist` / `Path not found`)
       // nor as a create race (`same name`) — consumers and the parent walk parse those.
       throw new S5DirectoryLoadError(
@@ -2417,17 +2557,20 @@ export class FS5 {
       let position: string;
       let type: "file" | "directory";
       let timestamp: number | undefined;
+      let path: number[] | undefined;
 
       // Handle both Map and plain object formats
       if (data instanceof Map) {
         position = data.get("position");
         type = data.get("type");
         timestamp = data.get("timestamp");
+        path = data.get("path");
       } else {
         const cursorData = data as any;
         position = cursorData.position;
         type = cursorData.type;
         timestamp = cursorData.timestamp;
+        path = cursorData.path;
       }
 
       if (
@@ -2441,6 +2584,7 @@ export class FS5 {
         position,
         type,
         timestamp,
+        ...(path ? { path } : {}),
       };
     } catch (e) {
       throw new Error(`Failed to parse cursor: ${e}`);
@@ -2448,23 +2592,14 @@ export class FS5 {
   }
 
   /**
-   * Is the directory `ref` links to empty? Read FRESH (this decides a delete, and another tab
-   * may have just added a child) through the link the caller already holds. Used inside a
-   * sharded parent, where `getKeySet` (not HAMT-aware) cannot address the child. A linked
-   * directory whose entry is missing throws (retryable), never "empty".
+   * Is the directory at `path` empty? Read FRESH: this decides a delete, and another tab may have
+   * just added a child. One that cannot be loaded right now throws, it is never "empty".
    */
-  private async _isLinkedDirectoryEmpty(ref: DirRef, path: string): Promise<boolean> {
-    let publicKey: Uint8Array;
-    try {
-      publicKey = linkPublicKey(ref.link);
-    } catch {
-      return false; // a link we cannot read is never judged empty
-    }
-    const meta = await this._getDirectoryMetadata(
-      { publicKey, writeKey: undefined, encryptionKey: undefined },
-      { fresh: true, path, requireEntry: true }
-    );
-    return meta !== undefined && isDirectoryEmpty(meta.directory);
+  private async _isEmptyForDelete(path: string): Promise<boolean> {
+    const dir = await this._loadDirectory(path, { fresh: true });
+    if (!dir) return false;
+    // A folder in the old form stayed "large" even without a single entry.
+    return isLargeFolder(dir) ? (await this._entriesOf(dir)).count === 0 : isDirectoryEmpty(dir);
   }
 
   /**
@@ -2505,12 +2640,13 @@ export class FS5 {
    * tab can make stale.)
    *
    * `createParents: false` (used by `delete`): a missing directory on the path means there
-   * is nothing to update — return without writing anything.
+   * is nothing to update — return without writing anything, after calling `onParentMissing`
+   * (the updater may have run before, in an attempt whose save was refused).
    */
   private async _updateDirectory(
     path: string,
     updater: DirectoryTransactionFunction,
-    opts?: { createParents?: boolean }
+    opts?: { createParents?: boolean; onParentMissing?: () => void }
   ): Promise<void> {
     dbg('FS5', '_updateDirectory', 'ENTER', { path });
     const preprocessedPath = await this._preprocessLocalPath(path || "home");
@@ -2522,6 +2658,7 @@ export class FS5 {
       if (!isPathResolutionMiss(e)) throw e;
       if (opts?.createParents === false) {
         dbg('FS5', '_updateDirectory', 'A directory on the path does not exist - nothing to update', { path });
+        opts.onParentMissing?.();
         return;
       }
       await this._createMissingDirectories(path);
@@ -2589,7 +2726,7 @@ export class FS5 {
       } catch (error: any) {
         // A directory that exists but cannot be loaded right now is NOT missing: creating
         // it can only fail ("same name") or, worse, decide from a guess. Surface it.
-        if (isS5DirectoryLoadError(error)) throw error;
+        if (isS5DirectoryLoadError(error) || isS5FolderFormatError(error)) throw error;
         // Directory might not exist, try to create it
         dbg('DIRECTORY', '_updateDirectory', 'Error loading directory - attempting create', {
           currentPath,
@@ -2679,12 +2816,12 @@ export class FS5 {
       timestamp: file.timestamp
         ? new Date(file.timestamp * 1000).toISOString()
         : undefined,
-      custom: file.extra ? Object.fromEntries(file.extra) : undefined,
+      custom: file.extra ? copyOf(Object.fromEntries(file.extra)) : undefined,
     };
 
     // Add optional fields if present
     if (file.locations && file.locations.length > 0) {
-      metadata.locations = file.locations;
+      metadata.locations = copyOf(file.locations);
     }
 
     if (file.prev) {
@@ -2708,216 +2845,14 @@ export class FS5 {
     };
   }
 
-  // HAMT Integration Methods (Week 3)
-
-  /**
-   * Serialize a directory with HAMT backing
-   * @param dir Directory to serialize
-   * @param hamt HAMT instance containing the entries
-   * @returns Serialized directory bytes
-   */
-  private async _serialiseShardedDirectory(
-    dir: DirV1,
-    hamt: HAMT
-  ): Promise<Uint8Array> {
-    // Store HAMT structure
-    const hamtData = hamt.serialise();
-    const { hash } = await this.api.uploadBlob(new Blob([hamtData as BlobPart]));
-
-    // Update directory to reference HAMT
-    dir.header.sharding = {
-      type: "hamt",
-      config: {
-        bitsPerLevel: 5,
-        maxInlineEntries: 1000,
-        hashFunction: 0,
-      },
-      root: {
-        cid: hash,
-        totalEntries: dir.files.size + dir.dirs.size,
-        depth: await hamt.getDepth(),
-      },
-    };
-
-    // Clear inline maps for sharded directory
-    dir.files.clear();
-    dir.dirs.clear();
-
-    // Serialize using DirV1Serialiser
-    return DirV1Serialiser.serialise(dir);
+  /** The entry of a file in a loaded folder, whatever the folder's size. */
+  private async _getFileFromDirectory(dir: DirV1, fileName: string): Promise<FileRef | undefined> {
+    return (await (await this._entriesOf(dir)).get(`f:${fileName}`)) as FileRef | undefined;
   }
 
-  /**
-   * List entries from a HAMT-backed directory
-   * @param hamt HAMT instance
-   * @param cursor Optional cursor for pagination
-   * @returns Async iterator of directory entries
-   */
-  private async *_listWithHAMT(
-    hamt: HAMT,
-    cursor?: string
-  ): AsyncIterableIterator<ListResult> {
-    const parsedCursor = cursor ? this._parseCursor(cursor) : undefined;
-    const iterator = parsedCursor?.path
-      ? hamt.entriesFrom(parsedCursor.path)
-      : hamt.entries();
-
-    for await (const [key, value] of iterator) {
-      if (key.startsWith("f:")) {
-        // File entry
-        const name = key.substring(2);
-        const fileRef = value as FileRef;
-        const metadata = this._extractFileMetadata(fileRef);
-
-        yield {
-          name,
-          type: "file",
-          size: metadata.size,
-          mediaType: metadata.mediaType,
-          timestamp: metadata.timestamp,
-          cursor: this._encodeCursor({
-            position: name,
-            type: "file",
-            timestamp: metadata.timestamp,
-            path: await hamt.getPathForKey(key),
-          }),
-        };
-      } else if (key.startsWith("d:")) {
-        // Directory entry
-        const name = key.substring(2);
-        const dirRef = value as DirRef;
-
-        yield {
-          name,
-          type: "directory",
-          cursor: this._encodeCursor({
-            position: name,
-            type: "directory",
-            timestamp: dirRef.ts_seconds,
-            path: await hamt.getPathForKey(key),
-          }),
-        };
-      }
-    }
-  }
-
-  /**
-   * Get a file from a directory (supports both regular and HAMT-backed)
-   * @param dir Directory to search
-   * @param fileName Name of the file
-   * @returns FileRef or undefined if not found
-   */
-  private async _getFileFromDirectory(
-    dir: DirV1,
-    fileName: string
-  ): Promise<FileRef | undefined> {
-    if (dir.header.sharding?.root?.cid) {
-      // Load HAMT and query
-      const hamtData = await this._downloadHamtRoot(dir.header.sharding.root.cid);
-      const hamt = await HAMT.deserialise(hamtData, this.api);
-      return (await hamt.get(`f:${fileName}`)) as FileRef | undefined;
-    } else {
-      // Regular lookup
-      return dir.files.get(fileName);
-    }
-  }
-
-  /**
-   * Get a directory reference from a directory (supports both regular and HAMT-backed)
-   * @param dir Directory to search
-   * @param dirName Name of the subdirectory
-   * @returns DirRef or undefined if not found
-   */
-  private async _getDirectoryFromDirectory(
-    dir: DirV1,
-    dirName: string
-  ): Promise<DirRef | undefined> {
-    if (dir.header.sharding?.root?.cid) {
-      // Load HAMT and query
-      const hamtData = await this._downloadHamtRoot(dir.header.sharding.root.cid);
-      const hamt = await HAMT.deserialise(hamtData, this.api);
-      return (await hamt.get(`d:${dirName}`)) as DirRef | undefined;
-    } else {
-      // Regular lookup
-      return dir.dirs.get(dirName);
-    }
-  }
-
-
-  /**
-   * Check and convert directory to sharded if it exceeds threshold
-   * @param dir Directory to check
-   * @returns Updated directory if sharding was applied
-   */
-  private async _checkAndConvertToSharded(dir: DirV1): Promise<DirV1> {
-    const totalEntries = dir.files.size + dir.dirs.size;
-
-    // Log warning when approaching threshold
-    if (!dir.header.sharding && totalEntries >= 950) {
-      debug.fs5(' HAMT: Approaching shard threshold', {
-        currentEntries: totalEntries,
-        threshold: 1000,
-        willShard: totalEntries >= 1000
-      });
-    }
-
-    if (!dir.header.sharding && totalEntries >= 1000) {
-      debug.fs5(' HAMT: Converting to sharded directory', {
-        totalEntries: totalEntries,
-        filesCount: dir.files.size,
-        dirsCount: dir.dirs.size,
-        bitsPerLevel: 5,
-        maxInlineEntries: 1000,
-        hashFunction: 'xxhash64'
-      });
-      // Create new HAMT
-      const hamt = new HAMT(this.api, {
-        bitsPerLevel: 5,
-        maxInlineEntries: 1000,
-        hashFunction: 0,
-      });
-
-      // Migrate all file entries
-      for (const [name, ref] of dir.files) {
-        await hamt.insert(`f:${name}`, ref);
-      }
-
-      // Migrate all directory entries
-      for (const [name, ref] of dir.dirs) {
-        await hamt.insert(`d:${name}`, ref);
-      }
-
-      // Update directory to use HAMT
-      const hamtData = hamt.serialise();
-      const { hash } = await this.api.uploadBlob(new Blob([hamtData as BlobPart]));
-
-      dir.header.sharding = {
-        type: "hamt",
-        config: {
-          bitsPerLevel: 5,
-          maxInlineEntries: 1000,
-          hashFunction: 0,
-        },
-        root: {
-          cid: hash,
-          totalEntries,
-          depth: await hamt.getDepth(),
-        },
-      };
-
-      // Clear inline maps
-      dir.files.clear();
-      dir.dirs.clear();
-
-      debug.fs5(' HAMT: Shard complete', {
-        cidHash: Array.from(hash.slice(0, 8)).map(b => b.toString(16).padStart(2, '0')).join(''),
-        totalEntries: totalEntries,
-        depth: await hamt.getDepth(),
-        structure: '32-way branching tree'
-      });
-    }
-
-    return dir;
+  /** The entry of a subfolder in a loaded folder. Its address may be lost: see `isLinkLost`. */
+  private async _getDirectoryFromDirectory(dir: DirV1, dirName: string): Promise<DirRef | undefined> {
+    return (await (await this._entriesOf(dir)).get(`d:${dirName}`)) as DirRef | undefined;
   }
 
   // Phase 6.3: Media Extensions
@@ -3024,6 +2959,7 @@ export class FS5 {
     for (let i = 0; i < segments.length - 1; i++) {
       const dirRef = await this._getDirectoryFromDirectory(dir, segments[i]);
       if (!dirRef) return undefined;
+      if (isLinkLost(dirRef)) throw this._linkLost(segments[i]);
 
       // Construct child KeySet from DirRef link
       if (dirRef.link.type === 'mutable_registry_ed25519' && dirRef.link.publicKey) {
@@ -3065,6 +3001,9 @@ export class FS5 {
       const data = await this.api.downloadBlobAsBytes(
         concatBytes(new Uint8Array([MULTIHASH_BLAKE3]), fileRef.hash)
       );
+      if (isLargeFolder(dir) && detailsLost(fileRef) && hasEncryptedLength(data.length, Number(fileRef.size))) {
+        return undefined; // encrypted, though its entry no longer says so
+      }
       dbg('FS5', 'readFromPublicDirectory', 'SUCCESS', { size: data.length });
       return data;
     } catch (e: any) {
@@ -3113,6 +3052,7 @@ export class FS5 {
 
     for (let i = 0; i < segments.length - 1; i++) {
       const dirRef = await this._getDirectoryFromDirectory(dir, segments[i]);
+      if (dirRef && isLinkLost(dirRef)) throw this._linkLost(segments[i]);
       if (!dirRef || dirRef.link.type !== 'mutable_registry_ed25519' || !dirRef.link.publicKey) {
         return undefined;
       }
@@ -3127,6 +3067,7 @@ export class FS5 {
     }
 
     const finalRef = await this._getDirectoryFromDirectory(dir, segments[segments.length - 1]);
+    if (finalRef && isLinkLost(finalRef)) throw this._linkLost(segments[segments.length - 1]);
     if (!finalRef || finalRef.link.type !== 'mutable_registry_ed25519' || !finalRef.link.publicKey) {
       return undefined;
     }

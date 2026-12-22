@@ -22,6 +22,14 @@ export {
   isS5AbortError,
 } from '../identity/errors.js';
 export { isS5PathNotFoundError } from '../fs/errors.js';
+export {
+  S5FileKeyLostError,
+  isS5FileKeyLostError,
+  S5FolderFormatError,
+  isS5FolderFormatError,
+  S5InvalidPathError,
+  isS5InvalidPathError,
+} from '../fs/errors.js';
 export type { StorageServicesStatus, StorageServicesState, StorageServicesOptions, BlobMissCacheOptions } from '../identity/api.js';
 export type { PortalAttempt, PortalOperation, PortalErrorReason } from '../identity/errors.js';
 export type { PortalRetryOptions } from '../identity/portal-policy.js';

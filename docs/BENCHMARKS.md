@@ -206,8 +206,8 @@ This makes efficient data structures essential - HAMT prevents this from becomin
 
 - **Branching Factor**: 32 (5 bits per level)
 - **Hash Function**: xxhash64 (via WASM)
-- **Node Types**: Leaf (<1000 entries) or Internal (bitmap + children)
-- **Serialization**: Deterministic CBOR matching Rust implementation
+- **Node Types**: Leaf (at most 100 entries since beta.58, 1,000 before) or Internal (bitmap + children)
+- **Serialization**: CBOR with a fixed order of fields, in a form of this library
 
 ### Registry Operations Breakdown
 

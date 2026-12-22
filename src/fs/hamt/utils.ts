@@ -1,5 +1,6 @@
 import { blake3 } from "@noble/hashes/blake3";
 import xxhashInit from "xxhash-wasm";
+import { xxh64 } from "./xxh64.js";
 
 /**
  * Bitmap operations for HAMT nodes
@@ -27,17 +28,18 @@ export class HAMTBitmapOps {
   }
 
   /**
-   * Set bit at index
+   * Set bit at index. Always unsigned: JavaScript's bit operators would make the bitmap
+   * negative once slot 31 is in use.
    */
   setBit(bitmap: number, index: number): number {
-    return bitmap | (1 << index);
+    return (bitmap | (1 << index)) >>> 0;
   }
 
   /**
-   * Unset bit at index
+   * Unset bit at index (unsigned, as `setBit`)
    */
   unsetBit(bitmap: number, index: number): number {
-    return bitmap & ~(1 << index);
+    return (bitmap & ~(1 << index)) >>> 0;
   }
 
   /**
@@ -69,64 +71,78 @@ export class HAMTBitmapOps {
   }
 }
 
+/** xxhash64, set once by `initialize()` for all hashers. */
+let h64: ((input: string) => bigint) | undefined;
+let loading: Promise<void> | undefined;
+
 /**
  * Hash functions for HAMT
  */
 export class HAMTHasher {
-  private xxhash: any = null;
-  private initialized = false;
-
   /**
-   * Initialize the hasher (load xxhash WASM)
+   * Load xxhash (WebAssembly). Where that cannot start, the SAME hash in plain JavaScript takes
+   * over. It must be the same one: the hash decides where an entry is kept, and up to beta.57 a
+   * browser that blocks WebAssembly could not find what other browsers had saved.
    */
   async initialize(): Promise<void> {
-    if (this.initialized) return;
-    
-    try {
-      const xxhash = await xxhashInit();
-      this.xxhash = xxhash;
-      this.initialized = true;
-    } catch (error) {
-      console.warn("Failed to load xxhash-wasm, using fallback hash", error);
-      // Use fallback implementation
-      this.xxhash = {
-        h64: (input: string) => {
-          // Simple hash for fallback/testing
-          let hash = 0n;
-          const bytes = new TextEncoder().encode(input);
-          for (let i = 0; i < bytes.length; i++) {
-            hash = (hash << 5n) - hash + BigInt(bytes[i]);
-            hash = hash & 0xFFFFFFFFFFFFFFFFn;
-          }
-          // Ensure non-zero hash
-          return hash || 1n;
-        }
-      };
-      this.initialized = true;
-    }
+    loading ??= xxhashInit().then(
+      (wasm) => {
+        h64 = (input) => wasm.h64(input);
+      },
+      () => {
+        h64 = xxh64;
+      }
+    );
+    await loading;
   }
 
-  /**
-   * Hash a key using the specified hash function
-   * @param key Key to hash
-   * @param hashFunction 0 = xxhash64, 1 = blake3
-   * @returns 64-bit hash as bigint
-   */
-  async hashKey(key: string, hashFunction: number): Promise<bigint> {
-    if (!this.initialized) {
-      await this.initialize();
-    }
-
+  /** 64-bit hash of a key; 0 = xxhash64, 1 = blake3 (first 64 bits). Call `initialize()` first. */
+  hash(key: string, hashFunction: number): bigint {
     if (hashFunction === 0) {
-      // xxhash64
-      const hash = this.xxhash.h64(key);
-      // Ensure we return a bigint
-      return typeof hash === 'bigint' ? hash : BigInt(hash);
-    } else {
-      // blake3 - extract first 64 bits
-      const hash = blake3(new TextEncoder().encode(key));
-      const view = new DataView(hash.buffer, hash.byteOffset, hash.byteLength);
-      return view.getBigUint64(0, false); // big-endian
+      if (!h64) throw new Error("HAMTHasher: initialize() first");
+      return h64(key);
     }
+    const hash = blake3(new TextEncoder().encode(key));
+    return new DataView(hash.buffer, hash.byteOffset, hash.byteLength).getBigUint64(0, false);
+  }
+
+  /** `hash`, loading the hash function first if necessary. */
+  async hashKey(key: string, hashFunction: number): Promise<bigint> {
+    await this.initialize();
+    return this.hash(key, hashFunction);
+  }
+}
+
+/**
+ * A name as it can be stored. Half an emoji (a lone surrogate, as left by cutting a string in the
+ * middle) has no UTF-8 form. Encoders and decoders replace it, each in its own way, and the stored
+ * name would then no longer lead to the place its hash pointed to. So it is replaced here, before
+ * the name is used, in the way `TextEncoder` and with it the hash does it.
+ */
+export function wellFormed(name: string): string {
+  return name.replace(/[\ud800-\udfff]/gu, "\ufffd");
+}
+
+/**
+ * Entries under their `wellFormed` names. Two names may become the same one by that. The one that
+ * already was in this form comes first, so that it can keep its name.
+ */
+export function withWellFormedNames<T>(entries: Iterable<[string, T]>): Array<[string, T]> {
+  const [same, changed]: [Array<[string, T]>, Array<[string, T]>] = [[], []];
+  for (const [name, value] of entries) {
+    const now = wellFormed(name);
+    (now === name ? same : changed).push([now, value]);
+  }
+  return [...same, ...changed];
+}
+
+/**
+ * Run `work` for every item, `atOnce` at a time. If one fails, the others of its group are waited
+ * for before the error is passed on: nothing may still be running when the caller gives up.
+ */
+export async function inGroups<T>(items: T[], atOnce: number, work: (item: T) => Promise<unknown>): Promise<void> {
+  for (let i = 0; i < items.length; i += atOnce) {
+    const results = await Promise.allSettled(items.slice(i, i + atOnce).map(work));
+    for (const r of results) if (r.status === "rejected") throw r.reason;
   }
 }

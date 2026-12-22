@@ -73,6 +73,8 @@
     - [HAMT Behavior](#hamt-behavior)
     - [Working with Large Directories](#working-with-large-directories)
     - [HAMT Implementation Details](#hamt-implementation-details)
+    - [Folders damaged by earlier releases](#folders-damaged-by-earlier-releases)
+    - [Old and new versions side by side](#old-and-new-versions-side-by-side)
   - [Directory Utilities (Phase 4)](#directory-utilities-phase-4)
     - [DirectoryWalker](#directorywalker)
     - [BatchOperations](#batchoperations)
@@ -752,6 +754,9 @@ async get(path: string, options?: GetOptions): Promise<any | undefined>
   (with `fresh: true`, a certain absence)
 - `S5DirectoryLoadError` (`retryable: true`) — a directory on the path exists but cannot be
   loaded right now; see [Unavailable Directories](#unavailable-directories--s5directoryloaderror)
+- `S5FileKeyLostError` (beta.58) — an encrypted file whose key an earlier release dropped; see
+  [Folders damaged by earlier releases](#folders-damaged-by-earlier-releases)
+- `S5FolderFormatError` (beta.58) — a folder on the path is stored in a form this version does not know
 
 #### Data Decoding
 
@@ -793,6 +798,10 @@ async put(path: string, data: any, options?: PutOptions): Promise<void>
 - **options** (PutOptions, optional): Configuration options
   - `mediaType` (string): MIME type for the file
   - `timestamp` (number): Custom timestamp (milliseconds since epoch)
+  - `encryption` (object): see [Encryption](#encryption)
+
+Throws `S5InvalidPathError` if the file or a folder that would have to be created is called `.` or `..`,
+or has a name that changes when it is stored (beta.58); see [Path Resolution](#path-resolution).
 
 #### Automatic Encoding
 
@@ -863,9 +872,15 @@ async getMetadata(path: string, options?: { fresh?: boolean }): Promise<Record<s
   type: "directory",
   name: "documents",
   fileCount: 10,       // Number of files
-  directoryCount: 3    // Number of subdirectories
+  directoryCount: 3,   // Number of subdirectories
+  sharding: undefined, // Set for a large folder (1,000 entries and more)
+  // Only for a large folder in which beta.57 or earlier may have lost saves (beta.58):
+  // savesMayBeLost: true
 }
 ```
+
+`detailsLost: true` on a file or folder means that an earlier release dropped its details; see
+[Folders damaged by earlier releases](#folders-damaged-by-earlier-releases).
 
 #### Example
 
@@ -896,8 +911,10 @@ async delete(path: string): Promise<boolean>
 
 #### Returns
 
-- `true` if successfully deleted
-- `false` if the path doesn't exist
+- `true` if this call removed it
+- `false` if the path doesn't exist, if the directory is not empty, or if somebody else removed it first
+  (since beta.58 also when this shows only at the second attempt; before, `true` was possible although
+  nothing had been removed)
 
 #### Notes
 
@@ -945,8 +962,11 @@ interface ListResult {
   mediaType?: string;    // MIME type (for files)
   timestamp?: number;    // Milliseconds since epoch
   cursor?: string;       // Pagination cursor
+  detailsLost?: boolean; // An earlier release dropped this entry's details; mediaType is a guess (beta.58)
 }
 ```
+
+The order is fixed but has no meaning, and it differs between small and large folders.
 
 #### Example
 
@@ -1010,10 +1030,12 @@ console.log(data); // Original decrypted data
 
 ### User-Provided Encryption Keys
 
-For advanced use cases, you can provide your own encryption key:
+If your app must keep its own copy of the key, it can provide the key. **A key must be used only once: a new one for
+every file and every save**, never one derived from a password or an account. See
+[Encryption Key Storage](#encryption-key-storage).
 
 ```typescript
-// Generate or derive a 32-byte encryption key
+// 32 random bytes, new for every file and every save
 const encryptionKey = s5.api.crypto.generateSecureRandomBytes(32);
 
 // Store with custom key
@@ -1077,34 +1099,6 @@ for await (const item of s5.fs.list("home/personal")) {
 }
 ```
 
-#### Key Management with Derived Keys
-
-```typescript
-// Derive encryption key from user password (in production, use proper KDF)
-import { hashBlake3 } from "@s5-dev/s5js";
-
-async function deriveKeyFromPassword(password: string): Promise<Uint8Array> {
-  const encoder = new TextEncoder();
-  return s5.api.crypto.hashBlake3(encoder.encode(password));
-}
-
-// Encrypt with password-derived key
-const userPassword = "correct-horse-battery-staple";
-const derivedKey = await deriveKeyFromPassword(userPassword);
-
-await s5.fs.put("home/diary/2024-01-15.txt", "Dear diary...", {
-  encryption: {
-    algorithm: "xchacha20-poly1305",
-    key: derivedKey,
-  },
-});
-
-// Decrypt with same password
-const sameKey = await deriveKeyFromPassword(userPassword);
-// Note: The key must match for decryption to work
-const entry = await s5.fs.get("home/diary/2024-01-15.txt");
-```
-
 #### Encrypting Binary Data
 
 ```typescript
@@ -1150,7 +1144,8 @@ console.log(`Restored ${restored.length} bytes`);
 
    - Data is split into 256 KiB chunks
    - Each chunk is encrypted with XChaCha20-Poly1305
-   - Each chunk gets a unique nonce (sequential: 0, 1, 2...)
+   - The chunks of a file are numbered (nonces 0, 1, 2...). The numbers start again with every file, so a key must
+     be used for one file and one save only. Keys made by the library always are
    - Encrypted blob is uploaded to S5 network
    - Encryption metadata (key, algorithm) stored in directory entry
 
@@ -1172,26 +1167,26 @@ console.log(`Restored ${restored.length} bytes`);
 - ⚠️ **Access Control**: Anyone with directory read access can decrypt files
 - ⚠️ **Key Exposure**: Keys are visible to anyone who can read the directory
 
-**For maximum security**, consider:
+- ⚠️ **Folders are not encrypted** (only the root is): whoever has a folder's address, or its stored content, as a
+  portal does, finds the keys of its files there
 
-1. **User-Provided Keys**: Supply your own keys and manage them separately
+**A key of your own (`encryption.key`) is stored in the folder as well.** It gives no more protection; it only lets
+your app keep a second copy of the key.
 
-   ```typescript
-   const userKey = deriveFromPassword(password); // Keep key separate
-   await s5.fs.put(path, data, { encryption: { key: userKey } });
-   ```
+> ⚠️ **Never use a key of your own twice: not for two files, and not for two saves of one file.** Whoever has both
+> stored contents and knows one of them can work out the other, without the key. So do not pass a key derived from a
+> password or an account. Leave `key` out, and the library makes a new one for every save. This applies to every
+> release. If your app has used one key for several files, save each of them again without `key`; the old contents
+> can stay on the portal.
 
-2. **Directory-Level Encryption**: Encrypt the entire directory with a separate key
-3. **Key Derivation**: Derive keys from user credentials that aren't stored
+**If a portal must not be able to read a file**, encrypt it in your app before `put`, and keep that key out of S5.
 
 #### Best Practices
 
-1. **Use Auto-Generated Keys** for convenience when directory access control is sufficient
-2. **Use Custom Keys** when you need encryption independent of directory access
+1. **Leave `key` out** unless your app must keep its own copy of the key
+2. **With your own key**: 32 random bytes, new for every file and every save
 3. **Never commit encryption keys** to source control
-4. **Rotate keys periodically** for sensitive data
-5. **Use strong key derivation** (e.g., PBKDF2, Argon2) if deriving from passwords
-6. **Consider the threat model**: Encryption protects against network observers and storage providers, but not against directory access
+4. **Consider the threat model**: Encryption protects the content for as long as its folder is not known, not against someone who can read the folder
 
 #### What Encryption Protects
 
@@ -1301,6 +1296,7 @@ interface ListResult {
   mediaType?: string;    // MIME type (for files)
   timestamp?: number;    // Milliseconds since epoch
   cursor?: string;       // Opaque cursor for pagination
+  detailsLost?: boolean; // See "Folders damaged by earlier releases" (beta.58)
 }
 ```
 
@@ -1311,6 +1307,18 @@ interface ListResult {
 - Empty path (`""`) refers to the root directory
 - Paths are case-sensitive
 - UTF-8 characters are supported in file and directory names
+- **`.` and `..` are ordinary names, not directions** (beta.58). Nothing new can be created under them
+  (`S5InvalidPathError`). Until beta.57 `home/..` reached the root directory. Something that is already
+  stored under such a name can still be read and deleted
+- **Names that change when they are stored are refused for everything new** (`S5InvalidPathError`, beta.58): names
+  with half an emoji in them, as `"Holiday photos 😀".slice(0, 16)` leaves it, and names longer than 64 bytes that
+  begin with the invisible character U+FEFF. Cut texts with `Array.from(title).slice(0, 16).join("")`
+- What earlier releases have stored under such a name can be read, replaced and deleted by exactly that name. Some
+  saves turned half an emoji into `���` or `�`; reading still finds the file by the name the app gave it. To replace
+  or delete it then, use the name `list()` gives: another file may look the same (`S5InvalidPathError`)
+- A **folder** whose name was changed that way can be read, but saving below the changed name is refused
+  (`Missing write access …`, beta.58): its address follows from the name it was created with. That name still works;
+  or copy the folder to a new one
 - Avoid trailing slashes except for clarity
 
 ## Cursor-Based Pagination
@@ -1351,9 +1359,10 @@ async function listAllItems(path: string, pageSize: number = 100) {
 
 ### Cursor Stability
 
-- Cursors remain valid as long as the directory structure is stable
-- Adding items after the cursor position doesn't invalidate it
-- Deleting items before the cursor may cause skipped entries
+- Adding and deleting items between two pages does not invalidate a cursor, not even deleting the item it
+  belongs to
+- If the folder reaches 1,000 entries between two pages, the listing starts again: entries may repeat, none
+  is left out (beta.58)
 - Cursors encode position, type, and name for stability
 
 ## Error Handling
@@ -1389,6 +1398,10 @@ A directory that **cannot be loaded right now** is reported differently from one
 | Registry entry exists, but the blob fails to download | `S5DirectoryLoadError`, `retryable: true`, `reason: 'blob-unavailable'` |
 | No local registry entry and **no connected peer** could be asked | `S5DirectoryLoadError`, `retryable: true`, `reason: 'registry-unavailable'` (beta.56) |
 | The parent **links** it, but its registry entry cannot be found | `S5DirectoryLoadError`, `retryable: true`, `reason: 'entry-unavailable'` (beta.56 — was `undefined` / empty) |
+| Every portal answers that it does not store the blob | `S5DirectoryLoadError`, `retryable: false`, `reason: 'blob-not-found'` (beta.57) |
+| A part of a **large** folder's list of entries fails to download | The same two errors, with the folder's path. Saves to that folder fail too and write nothing (beta.58) |
+| The address of a subfolder was dropped by an earlier release (public readers only) | `S5DirectoryLoadError`, `retryable: false`, `reason: 'link-lost'` (beta.58); works again after the owner's next save in the folder above it |
+| The folder is stored in a form this version does not know | `S5FolderFormatError` (`code: 'S5_FOLDER_FORMAT'`, `retryable: false`): update the app (beta.58) |
 | Structurally incomplete (e.g. a root with neither `home` nor `archive`) | `S5DirectoryLoadError`, `retryable: false` |
 
 Never treat a `retryable` error as "empty". Doing so is what silently orphaned user
@@ -1429,7 +1442,11 @@ The error names the directory that failed — `error.path` (`""` for the filesys
 and `error.publicKey` (its hex registry key) — which is the *directory* that could not be
 loaded, not the path you originally asked for. Use `isS5DirectoryLoadError()` rather than
 `instanceof`; it works across bundler boundaries. `repairDirectory` only acts on
-`reason: 'blob-unavailable'`.
+`reason: 'blob-unavailable'` and `'blob-not-found'`.
+
+**Behaviour change (beta.58).** `error.path` is the real path. Until beta.57 spaces, umlauts and characters
+such as `?` came percent-encoded or cut off, and `repairDirectory(error.path)` then repaired nothing. Remove
+your own decoding if you have any.
 
 ### Fresh reads (beta.56)
 
@@ -1549,6 +1566,7 @@ try {
 | `"loadable"` | Re-checked at repair time and the blob came back. No-op. |
 | `"absent"` | No registry entry; nothing to repair. A normal write will create it. |
 | `"not-derivable"` | The parent links this name to a key that is not the one derived from the path (an externally-linked directory). Refuses rather than write to the wrong key. |
+| `"entries-unavailable"` | A **large** folder whose own blob is there, but not all blobs with its entries (beta.58). It is not rebuilt, because that would give up the entries that are there. If the parts come back, everything works again. |
 
 `{ repaired: true, path, publicKey, previousRevision, newRevision, relinked? }` republishes
 the directory at `newRevision`.
@@ -1758,7 +1776,14 @@ await s5.fs.put("home/newfolder/data.json", { created: Date.now() });
 
 ## HAMT (Hash Array Mapped Trie) Support
 
-The Enhanced S5.js implementation includes automatic HAMT sharding for efficient handling of large directories. This feature activates transparently when directories exceed 1000 entries.
+A folder that reaches 1,000 entries (files and direct subfolders counted together) keeps them in a tree of separate blobs, a HAMT. This happens by itself, and all calls work as before.
+
+> **Large folders lost data in every release up to and including beta.57.** The save that added the 1,000th
+> entry dropped the encryption keys, times and media types of all files in the folder, subfolders were
+> answered with `does not exist`, and from about 30,000 entries on saves were lost without an error. Fixed in
+> beta.58. **Every program that writes must be updated**: one that is not can still damage a folder. See
+> [Folders damaged by earlier releases](#folders-damaged-by-earlier-releases) and
+> [Old and new versions side by side](#old-and-new-versions-side-by-side).
 
 ### How HAMT Works
 
@@ -1766,7 +1791,11 @@ The Enhanced S5.js implementation includes automatic HAMT sharding for efficient
 - **Transparent Operation**: All existing API methods work seamlessly with sharded directories
 - **Performance**: O(log n) access time for directories with millions of entries
 - **Lazy Loading**: HAMT nodes are loaded on-demand for memory efficiency
-- **Deterministic**: Uses xxhash64 for consistent sharding across implementations
+- **Small saves**: a save sends the parts that changed. In a folder with 30,000 encrypted files that is about
+  250 KB (beta.58)
+- **Back to small**: a large folder that has lost its last entry becomes an ordinary empty folder, which can be
+  deleted
+- The root directory is encrypted and therefore never gets a tree
 
 ### HAMT Behavior
 
@@ -1798,10 +1827,72 @@ console.log(file); // O(log n) lookup time
 ### HAMT Implementation Details
 
 - **Branching Factor**: 32-way branching using 5-bit chunks
-- **Hash Function**: xxhash64 for key distribution
-- **Node Types**: Internal nodes (pointers) and leaf nodes (entries)
-- **Serialization**: CBOR format matching Rust S5 implementation
+- **Hash Function**: xxhash64 for key distribution, the same with and without WebAssembly (beta.58)
+- **Node Types**: Internal nodes (pointers) and leaf nodes (at most 100 entries, 1,000 before beta.58)
+- **Serialization**: CBOR, in a form of this library. The Rust implementation (s5-rs) has no HAMT and cannot read these folders
 - **Memory Efficient**: Nodes loaded only when accessed
+
+#### Stored form (since beta.58)
+
+For anyone who reads these blobs with other software. All maps are CBOR maps; `b9 00 03` is a map of length 3
+written with a two-byte length, as `sharding`, `config` and `root` are in the folder blob.
+
+- **Folder blob**: `5f 5d`, then `["S5.pro/hamt2", header, {}, {}]`. A small folder has `"S5.pro"` as its
+  first element. `header.sharding` is `{ type: "hamt", config: { bitsPerLevel: 5, maxInlineEntries: 100,
+  hashFunction: 0 }, root: { cid, totalEntries, depth, fileCount, savesMayBeLost? } }`.
+- **Listing blob** (address: `root.cid`, `1e` and the BLAKE3 hash): `{ version: 2, config, root: <node> }`.
+- **Node**: `{ bitmap, children, count, depth }`. One child per bit that is set, in the order of the slots:
+  `{ type: "node", cid }` for a further blob or `{ type: "leaf", entries: [[key, entry], …] }`.
+- **Key**: `f:<file name>` or `d:<folder name>`. Slot at depth *n*: bits *5n* to *5n + 4* of the xxhash64 of
+  the key, counted from the low end.
+- **Entry**: the same bytes as for the same file or folder in a small folder.
+
+A large folder with fields or parts this version does not know is **refused** with `S5FolderFormatError`,
+because the next save would drop them. Further fields in the folder's own header, with a text as key, are kept as
+they are, but not brought up to date. So a field that describes the content of the folder needs a new first element.
+
+### Folders damaged by earlier releases
+
+Beta.58 reads a large folder written by beta.57 or earlier as far as possible and stores it in the new form
+with the next save. That save takes longer, once.
+
+| What | Can it be recovered? |
+| --- | --- |
+| Files without encryption | The content was never lost |
+| Subfolders and everything in them | Yes, at once. For public readers after the owner's next save in the folder |
+| Files that were listed but not found by name, and files saved by beta.55 or earlier into a large folder | Yes |
+| Two versions of one file | Both are kept, the second as `name (recovered 3f9c21ab).ext` |
+| Encrypted files | Only with a key your app has kept: `get` throws `S5FileKeyLostError` |
+| Times and media types | No. The media type is guessed from the file name (`detailsLost: true`) |
+| Saves lost above about 32,000 entries | No. The folder has `savesMayBeLost: true` |
+
+```typescript
+import { isS5FileKeyLostError } from "@julesl23/s5js";
+
+try {
+  return await s5.fs.get(path);
+} catch (err) {
+  if (!isS5FileKeyLostError(err) || !myOwnKey) throw err; // the library cannot bring the key back
+  const content = await s5.fs.downloadAndDecryptBlob(err.hash, myOwnKey, err.size);
+  await s5.fs.put(path, content, { encryption: { algorithm: "xchacha20-poly1305" } }); // with a new key
+  return content;
+}
+```
+
+If one part of such a folder is gone for good, what is there can still be read by name, but the folder can
+neither be listed nor saved to.
+
+### Old and new versions side by side
+
+- A release up to beta.57 **refuses** a large folder that beta.58 has saved: `Invalid DirV1 magic string`. In
+  beta.47 to beta.49, `put` and `delete` give an error with an **empty message**; the text is in `String(err)`.
+  Read it as "please update", never as "not there".
+- In those releases `cidToPath` answers `null`, `getByCID` says `CID not found in file system`, `count` 0, and
+  `copyDirectory` leaves the large folder out and reports success. Never "copy, then delete" with one of them.
+- **beta.47 to beta.49 must not write**: if they cannot see a folder for a moment, they put an empty one in
+  its place. A browser tab with beta.55 or earlier can overwrite newer saves for up to 60 seconds: have old
+  tabs reloaded.
+- Small folders are the same in both directions.
 
 ## Directory Utilities (Phase 4)
 
@@ -1875,6 +1966,10 @@ try {
 }
 ```
 
+`walk`, `count`, `copyDirectory` and `deleteDirectory` finish on large folders since beta.58; before, they never
+ended. They throw for a folder that is unavailable, or stored in a form this version does not know, instead of
+leaving it out.
+
 #### count(options?)
 
 Count entries in a directory tree without loading all data.
@@ -1906,6 +2001,33 @@ const batch = new BatchOperations(s5.fs);
 #### copyDirectory(sourcePath, destPath, options?)
 
 Copy an entire directory tree to a new location.
+
+**Encrypted files stay encrypted (beta.58).** Each copy gets a new key. A file that cannot be decrypted or
+encrypted again (its key was lost, or its algorithm is not known) fails: it is counted in `failed`, listed in
+`errors`, and nothing of it is stored.
+
+The target must not be inside the source (beta.58: an error; before, it never ended). A file whose name changes when it
+is stored fails, see [Path Resolution](#path-resolution).
+
+##### Readable copies and thumbnails from earlier releases
+
+**Beta.57 and earlier stored two things unencrypted: the copies `copyDirectory` made of encrypted files, and the
+thumbnails `putImage` and `getThumbnail` made of encrypted images** (`.thumbnails/<image>` next to the image). Whoever
+has the address of one can read it, and updating does not change what is stored.
+
+1. **Find them.** Look at every file in the folders you copied to, and in every `.thumbnails` folder next to encrypted
+   images: `(await s5.fs.getMetadata(path))?.custom?.encryption` is missing. Do not rely on comparing with the original:
+   in a large folder it may have lost that mark itself.
+2. **Replace them, at the same path.** Do not delete the copy first: it may be the only version that can still be read.
+
+   ```typescript
+   const { mediaType } = (await s5.fs.getMetadata(path))!;
+   const content = await s5.fs.get(path);
+   await s5.fs.put(path, content, { mediaType, encryption: { algorithm: "xchacha20-poly1305" } });
+   ```
+
+3. **The old readable content stays on the portal.** Replacing or deleting a file only changes your folder. If it is
+   sensitive, ask the portal's operator to remove it, and treat it as known to others if its address was shared.
 
 ```typescript
 interface BatchOptions {
@@ -2477,6 +2599,10 @@ interface ImageReference {
 }
 ```
 
+**Encrypted images**: with the `encryption` option the thumbnail is encrypted too, with a new key of its own
+(beta.58). If it cannot be encrypted, it is not stored, and `thumbnailPath` is missing. Earlier releases stored it
+readable: see [Readable copies and thumbnails](#readable-copies-and-thumbnails-from-earlier-releases).
+
 **Note**: Content identifiers (CIDs) are not exposed. The path-based API abstracts away content addressing - files are identified by paths.
 
 #### Example
@@ -2510,7 +2636,8 @@ const result = await s5.fs.putImage('home/photos/raw.jpg', imageFile, {
 
 ### getThumbnail()
 
-Retrieve or generate a thumbnail for an image.
+Retrieve or generate a thumbnail for an image. The thumbnail of an encrypted image is stored encrypted (beta.58). One
+that is stored already is returned as it is, also a readable one from an earlier release.
 
 ```typescript
 async getThumbnail(
@@ -2766,6 +2893,7 @@ if (followPk) {
 | File in the directory, content blob unavailable | throws `S5DirectoryLoadError` `'blob-unavailable'` (retryable) — **beta.57** |
 | File in the directory, every portal says "not stored" | throws `S5DirectoryLoadError` `'blob-not-found'` (not retryable) — **beta.57** |
 | Directory segment missing | `undefined` |
+| Directory below an old large folder whose address was dropped | throws `S5DirectoryLoadError` `'link-lost'` until its owner saves there — **beta.58** (before: `undefined`) |
 | No registry entry for key | `undefined` |
 | Encrypted file | `undefined` (viewer cannot decrypt) |
 | Encrypted directory | `undefined` (defensive — child dirs are unencrypted in practice) |
@@ -2779,6 +2907,7 @@ if (followPk) {
 | Directory found on a mutable-registry (Ed25519) link | 32-byte `Uint8Array` pubkey |
 | Empty subpath (`""` or `"/"`) | input `remotePubKey` unchanged (pass-through) |
 | Any segment missing | `undefined` |
+| A segment whose address an earlier release dropped | throws `S5DirectoryLoadError` `'link-lost'` — **beta.58** |
 | Final segment is a file, not a directory | `undefined` |
 | Any segment is a `fixed_hash_blake3` (immutable) link | `undefined` (no registry entry to subscribe to) |
 | No registry entry for remote pubkey | `undefined` |
@@ -3045,6 +3174,8 @@ async cidToPath(cid: Uint8Array): Promise<string | null>
 
 **Throws:**
 - `Error` if CID size is invalid
+- The load error (`S5DirectoryLoadError`, `S5FolderFormatError`) if the CID was not found and a part of the tree
+  could not be read. `null` is a certain answer (since beta.58 also when a part is gone for good, `'blob-not-found'`)
 
 **Example:**
 
@@ -3077,6 +3208,7 @@ async getByCID(cid: Uint8Array): Promise<any>
 
 **Throws:**
 - `Error` if CID is not found or invalid size
+- The load error if a part of the tree could not be read, as `cidToPath`
 
 **Example:**
 

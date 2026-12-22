@@ -1,4 +1,4 @@
-// DirV1 type definitions matching Rust S5 implementation
+// DirV1 types. Field numbers as in s5-rs of June 2025 (0cf42fa); s5-rs has used others since August 2025.
 
 export interface FileRef {
   hash: Uint8Array; // 32 bytes
@@ -38,7 +38,9 @@ export interface HAMTShardingConfig {
   root?: {
     cid: Uint8Array;          // Root HAMT node CID
     totalEntries: number;      // Total entries in HAMT
-    depth: number;            // Maximum depth of tree
+    depth: number;            // Levels below the root (never lowered by deletions)
+    fileCount?: number;       // How many of the entries are files (since beta.58)
+    savesMayBeLost?: boolean; // beta.57 or earlier may have lost saves here (since beta.58)
   };
 }
 
@@ -51,7 +53,7 @@ export interface DirHeader {
 }
 
 export interface DirV1 {
-  magic: string; // "S5.pro"
+  magic: string; // "S5.pro", or "S5.pro/hamt2" when the entries are kept in a tree
   header: DirHeader;
   dirs: Map<string, DirRef>;
   files: Map<string, FileRef>;
@@ -118,6 +120,12 @@ export interface ListResult {
   mediaType?: string;
   timestamp?: number;
   cursor?: string;
+  /**
+   * The folder reached 1,000 entries under beta.57 or earlier, which dropped this entry's time and
+   * media type. `mediaType` is then a guess from the file extension. An encrypted file has lost its
+   * key as well: `get` answers with `S5FileKeyLostError`. Saving the file again completes it.
+   */
+  detailsLost?: boolean;
 }
 
 export interface GetOptions {
@@ -144,5 +152,5 @@ export interface CursorData {
   position: string; // Current position (name of last item)
   type: 'file' | 'directory'; // Type of last item
   timestamp?: number; // For stability checks
-  path?: number[]; // HAMT path for cursor positioning
+  path?: number[]; // Marks a cursor of a large folder (its entries have another order)
 }

@@ -1,34 +1,43 @@
-import { FileRef, DirRef } from "../dirv1/types.js";
+import type { DirRef, FileRef } from "../dirv1/types.js";
 
-/**
- * HAMT node structure for efficient directory storage
- */
-export interface HAMTNode {
-  /** 32-bit bitmap indicating which children are present */
+/** An entry of a large folder. Key: `f:<file name>` or `d:<folder name>`. */
+export type TreeEntry = [key: string, value: FileRef | DirRef];
+
+/** What a slot of a node holds. */
+export type TreeChild =
+  | { type: "leaf"; entries: TreeEntry[] }
+  /** A further node: its address, its decoded content, or both. Without `cid` it is not stored yet. */
+  | { type: "node"; cid?: Uint8Array; node?: TreeNode; loading?: Promise<TreeNode> };
+
+/** A node of the tree in memory. */
+export interface TreeNode {
+  /** Which of the 32 slots are in use (unsigned). */
   bitmap: number;
-  /** Sparse array of children (only populated positions) */
-  children: Array<HAMTChild>;
-  /** Total number of entries under this node */
+  /** One child per slot in use, in the order of the slots. */
+  children: TreeChild[];
+  /** Number of entries in this node and everything below it. */
   count: number;
-  /** Depth in the tree (0 = root) */
+  /** 0 for the root. */
   depth: number;
+  /** Differs from what is stored. A changed node always has a changed parent. */
+  changed: boolean;
 }
 
-/**
- * HAMT child can be either a node reference or a leaf with entries
- */
-export type HAMTChild =
-  | { type: "node"; cid: Uint8Array }                              // Reference to child node
-  | { type: "leaf"; entries: Array<[string, FileRef | DirRef]> };  // Inline entries
-
-/**
- * Configuration for HAMT behavior
- */
 export interface HAMTConfig {
-  /** Number of bits used per level (default: 5 = 32-way branching) */
+  /** Bits of the hash used per level (5 = 32 slots). */
   bitsPerLevel: number;
-  /** Maximum entries in a leaf before splitting (default: 8 for Week 1) */
+  /** A leaf with more entries is split. Readers follow the stored tree and never this number. */
   maxInlineEntries: number;
-  /** Hash function to use: 0 = xxhash64, 1 = blake3 */
+  /** 0 = xxhash64, 1 = blake3 (first 64 bits). */
   hashFunction: 0 | 1;
+}
+
+/** Where a tree keeps its blobs. `S5APIInterface` fits. */
+export interface TreeBlobs {
+  uploadBlob(blob: Blob): Promise<{ hash: Uint8Array }>;
+  downloadBlobAsBytes(hash: Uint8Array): Promise<Uint8Array>;
+  /** The folder the tree belongs to, for error messages. */
+  path?: string;
+  /** The folder blob is encrypted. What goes through `uploadBlob` is not. */
+  encrypted?: boolean;
 }
