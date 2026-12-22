@@ -398,6 +398,10 @@ const signature2 = await s5.sign(message, seed);
 
 Set portal auth token for immediate use in the current session. Does NOT persist the token.
 
+> **Do not call this before `storePortalCredentials` for the same portal.** That call is then refused with
+> `User already has an account on this service!`, and the account is not saved. `storePortalCredentials` also makes the
+> token usable at once, so `setPortalAuth` is only for sessions whose account you do not want to save.
+
 ```typescript
 setPortalAuth(portalUrl: string, authToken: string): void
 ```
@@ -420,6 +424,9 @@ await s5.fs.put('home/file.txt', 'Hello!');
 ### storePortalCredentials(portalUrl, seed, authToken)
 
 Store portal credentials for persistence across sessions AND configure for immediate use.
+
+Refused with `User already has an account on this service!` when another account for this portal is already saved, or
+when `setPortalAuth` was called for it before.
 
 ```typescript
 async storePortalCredentials(
@@ -459,51 +466,69 @@ import { CHALLENGE_TYPE_REGISTER, CHALLENGE_TYPE_LOGIN } from '@julesl23/s5js';
 
 ### Backend-Mediated Registration Flow
 
-Complete example of secure portal registration where the master token stays server-side:
+Complete example of secure portal registration where the master token stays server-side.
+
+**Register only if the user has no saved account.** Otherwise every sign-in adds an account to the portal.
 
 ```typescript
 // === BROWSER ===
 import { S5, CHALLENGE_TYPE_REGISTER } from '@julesl23/s5js';
 
-// 1. Generate purpose-specific seed
-const seedBytes = crypto.getRandomValues(new Uint8Array(32));
-const seed = base64UrlEncode(seedBytes);
+const portalUrl = 'https://s5.example.com';
+const s5 = await S5.create({ portalHints: [portalUrl] });
+await s5.recoverIdentityFromSeedPhrase(seedPhrase); // reads the saved account and logs in to it
 
-// 2. Get public key for this seed
-const pubKey = await s5.getSigningPublicKey(seed);
+// Ask first (beta.57 and later)
+const { state, error } = s5.storageServicesStatus;
+if (state === 'unavailable') throw error; // retryable: try again later, never register now
+if (state === 'absent') {
+  const { seed, authToken } = await registerThroughBackend();
+  // Saves the account and makes it usable at once. Do not call setPortalAuth before it.
+  await s5.storePortalCredentials(portalUrl, seed, authToken);
+}
+// state 'loaded': a saved account is there and logged in. Register nothing.
 
-// 3. Send pubKey to backend, get challenge
-const { challenge } = await fetch('/api/s5/register-start', {
-  method: 'POST',
-  body: JSON.stringify({ pubKey })
-}).then(r => r.json());
+async function registerThroughBackend() {
+  // 1. Generate purpose-specific seed
+  const seedBytes = crypto.getRandomValues(new Uint8Array(32));
+  const seed = base64UrlEncode(seedBytes);
 
-// 4. Build and sign the challenge message
-const challengeBytes = base64UrlDecode(challenge);
-const portalHostHash = await blake3(new TextEncoder().encode('s5.example.com'));
-const message = new Uint8Array([
-  CHALLENGE_TYPE_REGISTER,
-  ...challengeBytes,
-  ...portalHostHash
-]);
-const signature = await s5.sign(message, seed);
+  // 2. Get public key for this seed
+  const pubKey = await s5.getSigningPublicKey(seed);
 
-// 5. Send signature to backend, get authToken
-const { authToken } = await fetch('/api/s5/register-complete', {
-  method: 'POST',
-  body: JSON.stringify({
-    pubKey,
-    response: base64UrlEncode(message),
-    signature  // Already base64url encoded!
-  })
-}).then(r => r.json());
+  // 3. Send pubKey to backend, get challenge
+  const { challenge } = await fetch('/api/s5/register-start', {
+    method: 'POST',
+    body: JSON.stringify({ pubKey })
+  }).then(r => r.json());
 
-// 6. Configure S5 for immediate use
-s5.setPortalAuth('https://s5.example.com', authToken);
+  // 4. Build and sign the challenge message
+  const challengeBytes = base64UrlDecode(challenge);
+  const portalHostHash = await blake3(new TextEncoder().encode('s5.example.com'));
+  const message = new Uint8Array([
+    CHALLENGE_TYPE_REGISTER,
+    ...challengeBytes,
+    ...portalHostHash
+  ]);
+  const signature = await s5.sign(message, seed);
 
-// 7. Optionally persist for future sessions
-await s5.storePortalCredentials('https://s5.example.com', seed, authToken);
+  // 5. Send signature to backend, get authToken
+  const { authToken } = await fetch('/api/s5/register-complete', {
+    method: 'POST',
+    body: JSON.stringify({
+      pubKey,
+      response: base64UrlEncode(message),
+      signature  // Already base64url encoded!
+    })
+  }).then(r => r.json());
+
+  return { seed, authToken };
+}
 ```
+
+- Run this once after each `recoverIdentityFromSeedPhrase`. The state stays `absent` until the account record is read
+  again, even after `storePortalCredentials` has saved the account.
+- `loaded` says that the user has a saved account, not for which portal. The example is for apps that use one portal.
 
 ```typescript
 // === BACKEND (has master token) ===
