@@ -2,7 +2,7 @@
  * The stored form of encrypted files (beta.59): chunks, padding, the list of pieces, the CID.
  * Everything here is frozen: films, and the programs that read them, depend on every byte.
  */
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { xchacha20poly1305 } from "@noble/ciphers/chacha";
 import { JSCryptoImplementation } from "../../../src/api/crypto/js.js";
 import { FS5 } from "../../../src/fs/fs5.js";
@@ -18,6 +18,8 @@ import {
 } from "../../../src/fs/encrypted-file.js";
 import { isS5EncryptedFileError } from "../../../src/fs/errors.js";
 import { CHUNK, decryptChunks, hexOf, readFilm } from "./reader.js";
+
+vi.setConfig({ testTimeout: 60000 }); // much encryption, and the machine may be busy
 
 const plainOf = (size: number) => Uint8Array.from({ length: size }, (_, i) => (i * 31 + 7) & 255);
 

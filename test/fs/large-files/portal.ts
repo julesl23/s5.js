@@ -45,6 +45,10 @@ export class FakeUploads {
   delayMs = 0;
   onUpload?: (r: UploadRequest) => Fault | Promise<Fault>;
   onDownload?: (hash: string, n: number) => { status: number; body?: Uint8Array; headers?: Record<string, string> } | undefined;
+  downloading = 0;
+  mostDownloadsAtOnce = 0;
+  /** The answer comes at once, the content when this has resolved. */
+  beforeBody?: (hash: string, n: number, signal?: AbortSignal) => Promise<void>;
 
   fetch = async (url: string, init: any = {}): Promise<Response> => {
     if ((init.method ?? "GET") === "GET") return this.download(String(url), init.signal);
@@ -74,11 +78,24 @@ export class FakeUploads {
   private async download(url: string, signal?: AbortSignal): Promise<Response> {
     signal?.throwIfAborted();
     const hash = hexOf(BlobIdentifier.decode(url.split("/s5/blob/")[1]).hash.slice(-32));
-    this.downloads.push(hash);
-    const special = this.onDownload?.(hash, this.downloads.length - 1);
+    const n = this.downloads.push(hash) - 1;
+    const special = this.onDownload?.(hash, n);
     if (this.delayMs) await this.wait(this.delayMs, signal);
     if (special) return new Response((special.body ?? "") as BodyInit, { status: special.status, headers: special.headers });
     const bytes = this.stored.get(hash);
+    if (bytes && this.beforeBody) {
+      this.mostDownloadsAtOnce = Math.max(this.mostDownloadsAtOnce, ++this.downloading);
+      const body = (async () => {
+        try {
+          await Promise.race([this.beforeBody!(hash, n, signal), this.wait(2 ** 30, signal)]);
+          return bytes;
+        } finally {
+          this.downloading--;
+        }
+      })();
+      body.catch(() => {});
+      return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => (await body).slice().buffer } as unknown as Response;
+    }
     return bytes
       ? new Response(bytes as BodyInit, { status: 200 })
       : new Response("", { status: 404, headers: { "X-S5-Blob-Status": "not-found" } });

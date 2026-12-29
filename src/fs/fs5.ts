@@ -1088,7 +1088,7 @@ export class FS5 {
 
   /**
    * Read a file stored by `uploadFileEncrypted` or `uploadBlobEncrypted`, given its full encrypted CID,
-   * as a stream. A piece is loaded when the reader needs it.
+   * as a stream. Nothing is loaded before the first read, then a few pieces at a time (`parallel`).
    */
   public openFileEncrypted(cid: string | Uint8Array, options?: OpenFileOptions): Promise<EncryptedFile> {
     return openFileEncrypted(this.api, cid, options);

@@ -16,7 +16,7 @@
  *  - Cool-downs are scoped by (host, operation) — a slow missing-blob lookup on the download path
  *    must not block uploads — except 429, which is host-wide.
  *  - Requests that run at the same time (beta.59): a success does not end a cool-down that began after its
- *    request was sent; requests cancelled together count as one failure, and uploads refused together as one
+ *    request was sent; requests cancelled together count as one failure, and requests refused together as one
  *    busy outcome (not 2, 4, 8 s for one moment of trouble).
  *  - The state is module-level, keyed by host: every API instance in this JS realm shares it
  *    (it survives an identity switch). It is not shared across browser tabs.

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Post-grant releases are summarised below. For exhaustive per-version notes (including production-hardening fixes across beta.2–beta.44), see [`docs/POST_GRANT_UPDATE.md`](docs/POST_GRANT_UPDATE.md).
 
+## [0.9.0-beta.60] - 2026-12-29
+
+Improvements to large encrypted files after the first test on a real portal: films of up to 4.2 GB came back identical with
+beta.59, from Chromium, one of them after the browser was closed halfway. Nothing changes in what is stored.
+
+### Changed
+
+- **`openFileEncrypted` loads up to three pieces at a time** (new option `parallel`, 1 to 6), once the first one is there, and fewer on
+  a slow line or while a portal is busy. It holds up to three pieces (100 MB) in memory; `parallel: 1` reads one at a time as before.
+- **A peer has 8 s instead of 3 s to begin sending a piece of a film.** On the real portal every third piece took longer than 3 s, was
+  given up and fetched again. New option `headersTimeoutMs` of `downloadBlobAsBytes`; the default stays 3 s.
+- `uploadFileEncrypted` warns in the console, once, when the upload could not be continued after a restart, because the app's store has no
+  `delete` or `putIfNewer` or the progress cannot be saved.
+
+### Fixed
+
+- Downloads that a busy portal refuses together count as one refusal, as uploads do since beta.59: the pause after it no longer
+  grows with their number.
+
 ## [0.9.0-beta.59] - 2026-12-24
 
 Large encrypted files. Test version: tested against simulated portals, not yet against a real one.

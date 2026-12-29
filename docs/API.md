@@ -1809,6 +1809,9 @@ upload starts again with a new key. A plain `Blob` has no name and date: its upl
   starts again, on a portal that works.
 - **In Node nothing is remembered after the process has ended,** unless your app provides an IndexedDB that writes to disk
   (`fake-indexeddb` keeps everything in memory).
+- **If your app puts its own store in the place of the library's,** also one that only wraps it, the store must have `delete` and
+  `putIfNewer` (both optional in `KeyValueStore`). Without them, or if the device cannot save the progress, the upload works but cannot
+  go on after a restart. Since beta.60 a warning in the console says so.
 
 **`forgetUpload(file)`** removes what the device remembers: the film's key, sealed for the signed-in user, and a short record per piece. Until
 then a finished upload can be repeated without sending the film again, in case your app could not save the CID.
@@ -1832,8 +1835,17 @@ const { size, pieces, stream } = await s5.fs.openFileEncrypted(cid, { signal });
 await stream.pipeTo(await fileHandle.createWritable());
 ```
 
-A piece is loaded when the reader needs it. Trouble is waited out as for uploads (`giveUpAfterMs`). Reading from a position in the
-middle is not possible yet.
+| Option | Default | Meaning |
+|---|---|---|
+| `signal` | | Stops opening and reading (`S5AbortError`) |
+| `parallel` | 3 | Pieces at the same time, 1 to 6 (beta.60). At most this many are in memory, 33 MB each |
+| `giveUpAfterMs` | 600000 | As for uploads |
+
+Nothing is loaded before the first read. The first piece is loaded alone, so that reading starts quickly; after that the next ones are
+loaded ahead while your app reads. A slow reader does not make it load more. If your app usually reads only the beginning, use
+`parallel: 1`: then a piece is loaded only when it is needed. Trouble is waited out as for uploads. On a slow line, or while a
+portal is busy, fewer pieces are loaded at the same time. Without an identity (reading only) trouble is not waited out: a piece that
+cannot be loaded ends the reading, and your app has to open the file again. Reading from a position in the middle is not possible yet.
 
 #### Errors
 

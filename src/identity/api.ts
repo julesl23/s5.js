@@ -1239,7 +1239,9 @@ export class S5APIWithIdentity implements S5APIInterface {
             // A copy: the node rewrites the multihash byte in place.
             const bytes = await this.node.downloadBlobAsBytes(
                 new Uint8Array([MULTIHASH_BLAKE3, ...digest]),
-                signal || opts?.timeoutMs !== undefined ? { signal, bodyTimeoutMs: opts?.timeoutMs } : undefined,
+                signal || opts?.timeoutMs !== undefined || opts?.headersTimeoutMs !== undefined
+                    ? { signal, bodyTimeoutMs: opts?.timeoutMs, headersTimeoutMs: opts?.headersTimeoutMs }
+                    : undefined,
             );
             this.blobMisses.delete(key);
             return bytes;
@@ -1288,10 +1290,10 @@ export class S5APIWithIdentity implements S5APIInterface {
                     : r.kind === 'transient' ? 'transient' : 'error',
             });
             if (r.kind === 'busy') {
-                noteBusy(recordPortalBusy(host, 'download', r.status, r.retryAfterMs, this.portalRetry));
+                noteBusy(recordPortalBusy(host, 'download', r.status, r.retryAfterMs, this.portalRetry, began));
             } else if (r.kind === 'timeout' || r.kind === 'transient') {
                 // The portal keeps working on an abandoned lookup: back off from it, never re-send at once.
-                const cooldown = recordPortalTransient(host, 'download', this.portalRetry);
+                const cooldown = recordPortalTransient(host, 'download', this.portalRetry, began);
                 if (cooldown !== undefined) noteBusy(cooldown);
             } else if (r.kind === 'not-found') {
                 recordPortalSuccess(host, 'download', began); // it answered promptly and definitively

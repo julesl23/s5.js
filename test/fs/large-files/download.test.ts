@@ -73,10 +73,10 @@ describe("openFileEncrypted", () => {
     expect([e.size, (await all(e.stream)).length]).toEqual([0, 0]);
   });
 
-  test("T6.2 a piece is loaded when the reader needs it, not before, and nothing is kept", async () => {
+  test("T6.2 parallel: 1: a piece is loaded when the reader needs it, not before, and nothing is kept", async () => {
     const s = await setup();
     const cid = await s.upload(pattern(4 * PIECE));
-    const f = await s.open(cid);
+    const f = await s.open(cid, { parallel: 1 });
     await new Promise((r) => setTimeout(r, 30));
     expect(s.portal.downloads).toHaveLength(1); // the list
     const reader = f.stream.getReader();

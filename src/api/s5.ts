@@ -32,6 +32,8 @@ export interface DownloadBlobOptions {
     signal?: AbortSignal;
     /** Time limit for the content of one source, once it has answered (default 60000 ms for peers, 120000 for portals). */
     timeoutMs?: number;
+    /** Time a peer has to begin its answer (default 3000 ms). Portals always have 15000 ms. */
+    headersTimeoutMs?: number;
 }
 
 /**

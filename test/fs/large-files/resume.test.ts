@@ -163,6 +163,52 @@ describe("continuing", () => {
   });
 });
 
+describe("an upload that cannot be continued says so", () => {
+  const bytes = pattern(3 * PIECE);
+  const film = fileOf(bytes, "secret-title.mp4");
+  const warnings = async (work: () => Promise<unknown>) => {
+    const spy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await work();
+      return spy.mock.calls.map((c) => c.join(" "));
+    } finally {
+      spy.mockRestore();
+    }
+  };
+
+  test("T8.12 a store of the app without delete or putIfNewer: one warning, naming what is missing and not the file", async () => {
+    for (const missing of ["delete", "putIfNewer"]) {
+      const store: any = new Store();
+      store[missing] = undefined;
+      const s = await (await browser({ store })).open();
+      const said = await warnings(async () => { await s.upload(film); await s.upload(film); });
+      expect(said).toHaveLength(1);
+      expect(said[0]).toMatch(/cannot be continued/);
+      expect(said[0]).toMatch(/`delete` and `putIfNewer`/);
+      expect(said[0]).not.toMatch(/secret-title/);
+    }
+  });
+
+  test("T8.12 a record that cannot be written is said too", async () => {
+    const b = await browser();
+    b.store.before = () => { throw new Error("QuotaExceededError"); };
+    const s = await b.open();
+    expect(await warnings(() => s.upload(film))).toEqual([expect.stringMatching(/cannot be continued/)]);
+  });
+
+  test("T8.12 no warning where all is well, for a file in one piece, or for a plain Blob", async () => {
+    const good = await (await browser()).open();
+    const store: any = new Store();
+    store.delete = undefined;
+    const bad = await (await browser({ store })).open();
+    expect(await warnings(async () => {
+      await good.upload(film);
+      await bad.upload(fileOf(pattern(1000)));
+      await bad.upload(new Blob([bytes as BlobPart]));
+    })).toEqual([]);
+  });
+});
+
 describe("over the store browsers use (IndexedDB)", () => {
   test("T5.1 T5.12 going on after a restart, two tabs with different films, and forgetting", async () => {
     const { IDBStore } = await import("../../../src/kv/idb.js");

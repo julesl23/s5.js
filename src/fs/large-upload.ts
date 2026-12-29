@@ -92,6 +92,16 @@ const MAX_NEW_STARTS = 2;
 /** Files being uploaded, per API instance. */
 const underWay = new WeakMap<object, Set<string>>();
 
+/** API instances for which it has been said that nothing can be remembered. */
+const told = new WeakSet<object>();
+
+/** Without this the app would learn of it only after a restart, when hours of upload begin again. */
+function tellNotRemembered(api: object, why: string): void {
+  if (told.has(api)) return;
+  told.add(api);
+  console.warn(`[s5.js] uploadFileEncrypted: this upload works, but cannot be continued after a restart: ${why}.`);
+}
+
 const equal = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
 const fileChanged = () =>
   new S5EncryptedFileError("The file on this device has changed since the upload began, or cannot be read any more", "file-changed");
@@ -225,6 +235,11 @@ class Upload {
       () => ({ key: this.newKey(), chunksPerPiece: this.chunksPerPiece, portal: this.portal })
     );
     throwIfAborted(this.o.signal, "write");
+    if (this.fileId !== undefined && !upload) {
+      tellNotRemembered(this.api, this.api.localRecords
+        ? "the progress could not be saved on this device"
+        : "it needs a signed-in identity, and a store with `delete` and `putIfNewer` (see KeyValueStore)");
+    }
     const key = upload?.key ?? this.newKey();
     if (upload) this.portal = upload.portal;
     const toCheck = [...(upload?.stored ?? [])];

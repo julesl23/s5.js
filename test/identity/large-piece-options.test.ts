@@ -200,6 +200,33 @@ describe("cool-downs with several requests at once", () => {
   });
 });
 
+describe("downloads a busy portal refuses together", () => {
+  test("T8.11 are one refusal: the pause does not grow with their number; the next one is a second", async () => {
+    const min = 100;
+    const waiting: Array<() => void> = [];
+    const fetch = async () => {
+      await new Promise<void>((r) => waiting.push(r));
+      return new Response("", { status: 503 });
+    };
+    const node = { downloadBlobAsBytes: async () => { throw new Error("Blob not found: timeout"); } };
+    const api = await makeApi({ host: uniqueHost(), fetch: fetch as any, node, portalRetry: { ...FAST_RETRY, minCooldownMs: min, maxCooldownMs: 60000 } });
+    const read = () => rejection(api.downloadBlobAsBytes(withPrefix(), { cache: false }));
+    const until = async (n: number) => { while (waiting.length < n) await new Promise((r) => setTimeout(r, 1)); };
+    const burst = [1, 2, 3, 4, 5, 6].map(read);
+    await until(6);
+    waiting.forEach((answer) => answer());
+    for (const e of await Promise.all(burst)) {
+      expect(e.code).toBe("S5_BLOB_UNAVAILABLE");
+      expect(e.retryAfterMs).toBeLessThanOrEqual(min); // not 200, 400, ...
+    }
+    await new Promise((r) => setTimeout(r, min + 20));
+    const second = read();
+    await until(7);
+    waiting[6]();
+    expect((await second).retryAfterMs).toBeGreaterThan(min);
+  });
+});
+
 describe("one portal, time limits, timers", () => {
   test("T3.6 portal: only this host is asked; an unknown one is an error; the hosts can be listed", async () => {
     const [h1, h2] = [uniqueHost(), uniqueHost()];
@@ -230,6 +257,16 @@ describe("one portal, time limits, timers", () => {
     expect(seen[0]).toMatchObject({ bodyTimeoutMs: 80 });
     expect(e).toMatchObject({ code: "S5_BLOB_UNAVAILABLE", retryAfterMs: 0 });
     expect(e.attempts[1]).toMatchObject({ portal: host, outcome: "timeout" });
+  });
+
+  test("T8.10 headersTimeoutMs of a download reaches the node; without it the node keeps its own limit", async () => {
+    const seen: any[] = [];
+    const node = { downloadBlobAsBytes: async (_h: any, o: any) => { seen.push(o?.headersTimeoutMs); return bytes; } };
+    const { api } = await apiWith([], node);
+    await api.downloadBlobAsBytes(withPrefix(), { cache: false, headersTimeoutMs: 1234 });
+    await api.downloadBlobAsBytes(withPrefix(), { cache: false, timeoutMs: 80 });
+    await api.downloadBlobAsBytes(withPrefix(), { cache: false });
+    expect(seen).toEqual([1234, undefined, undefined]);
   });
 
   test("T3.9 a cancelled sleep leaves no timer behind", async () => {

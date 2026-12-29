@@ -58,9 +58,9 @@ export interface SendOptions extends PatienceOptions {
 /** Tries of a piece for which the portal reports a different content than was sent. */
 const MAX_INTEGRITY_TRIES = 3;
 /** Pieces this quick, as a part of the time limit, three in a row: one more at a time. */
-const QUICK = 0.25;
+export const QUICK = 0.25;
 /** A failed attempt without any answer that took longer than this part of the time limit: too slow. */
-const SLOW = 0.35;
+export const SLOW = 0.35;
 
 interface Outcome {
   i: number;
