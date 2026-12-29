@@ -53,6 +53,11 @@ export interface UploadFileOptions {
   resume?: boolean;
   /** Trouble in a row, without any piece getting through, after which the call fails (default 10 minutes). */
   giveUpAfterMs?: number;
+  /**
+   * Length of a film in seconds. Goes into the list of a film in pieces, so that a transcoder knows it
+   * before it has the whole film.
+   */
+  duration?: number;
 }
 
 export interface UploadedFile {
@@ -128,6 +133,10 @@ export async function uploadFileEncrypted(
   if (!Number.isInteger(parallel) || parallel < 1 || parallel > 6) {
     throw new RangeError("parallel must be a whole number from 1 to 6");
   }
+  const { duration } = options;
+  if (duration !== undefined && !(typeof duration === "number" && duration > 0 && Number.isFinite(duration))) {
+    throw new RangeError("duration must be a number of seconds greater than 0");
+  }
   throwIfAborted(options.signal, "write");
   const fileId = fileIdentity(file);
   const busy = underWay.get(api) ?? new Set<string>();
@@ -200,6 +209,7 @@ class Upload {
       encryptedSize: this.layout.encryptedSize,
       padding: this.layout.padding,
       key,
+      duration: this.o.duration,
       pieces: Array.from({ length: this.totalPieces }, (_, n) => ({
         hash: this.stored.get(n)!,
         size: this.plainSize(n) + (n === this.totalPieces - 1 ? this.layout.padding : 0) + this.chunksOf(n) * 16,

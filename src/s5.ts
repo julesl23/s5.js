@@ -158,10 +158,7 @@ export class S5 {
     if (this._closed) return;
     this._closed = true;
     this.apiWithIdentity?.close();
-    for (const peer of this.node.p2p?.peers?.values?.() ?? []) {
-      try { (peer as any).socket?.close?.(); } catch { /* already closed */ }
-      (peer as any).isConnected = false;
-    }
+    this.node.p2p?.close();
     this._ssListeners.clear();
   }
 
@@ -216,49 +213,52 @@ export class S5 {
     try {
       await awaitWithSignal(node.ensureInitialized(), signal, 'read');
     } catch (e) {
-      for (const peer of node.p2p?.peers?.values?.() ?? []) {
-        try { (peer as any).socket?.close?.(); } catch { /* already closed */ }
-      }
+      node.p2p?.close();
       throw e;
     }
 
-    const authStore = await IDBStore.open("auth");
-    if (!skipIdentityLoad && await authStore.contains(utf8ToBytes('identity_main'))) {
-      const newIdentity = await S5UserIdentity.unpack(
-        (await authStore.get(utf8ToBytes('identity_main'))) as Uint8Array,
+    try {
+      const authStore = await IDBStore.open("auth");
+      if (!skipIdentityLoad && await authStore.contains(utf8ToBytes('identity_main'))) {
+        const newIdentity = await S5UserIdentity.unpack(
+          (await authStore.get(utf8ToBytes('identity_main'))) as Uint8Array,
 
-      );
-      const s5 = new S5({
+        );
+        const s5 = new S5({
+          node,
+          authStore,
+          identity: newIdentity,
+          directoryCacheTtlMs,
+          portalRetry,
+          storageServices,
+          portalHints,
+          blobMissCache,
+        });
+        const apiWithIdentity = s5.newApiWithIdentity(newIdentity);
+        s5.apiWithIdentity = apiWithIdentity;
+        try {
+          // Resolves degraded when the account record exists but cannot be read (not strict).
+          await apiWithIdentity.initStorageServices({ signal });
+        } catch (e) {
+          s5.close();
+          throw e;
+        }
+        return s5;
+      }
+      return new S5({
         node,
         authStore,
-        identity: newIdentity,
+        identity: undefined,
         directoryCacheTtlMs,
         portalRetry,
         storageServices,
         portalHints,
         blobMissCache,
       });
-      const apiWithIdentity = s5.newApiWithIdentity(newIdentity);
-      s5.apiWithIdentity = apiWithIdentity;
-      try {
-        // Resolves degraded when the account record exists but cannot be read (not strict).
-        await apiWithIdentity.initStorageServices({ signal });
-      } catch (e) {
-        s5.close();
-        throw e;
-      }
-      return s5;
+    } catch (e) {
+      node.p2p?.close(); // nobody could do it later
+      throw e;
     }
-    return new S5({
-      node,
-      authStore,
-      identity: undefined,
-      directoryCacheTtlMs,
-      portalRetry,
-      storageServices,
-      portalHints,
-      blobMissCache,
-    });
   }
 
   generateSeedPhrase(): string {

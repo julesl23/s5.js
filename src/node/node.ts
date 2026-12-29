@@ -21,6 +21,8 @@ export interface NodeDownloadOptions {
     headersTimeoutMs?: number;
     bodyTimeoutMs?: number;
     exhaustedGraceMs?: number;
+    /** Give up after this long without any connected peer (default: `timeoutMs`). For callers that have another source. */
+    offlineMs?: number;
     /** Accepted for interface compatibility; a bare node has no client-side cache. */
     bypassCache?: boolean;
     /** Caller cancellation: stops the discovery wait and any in-flight request (`S5AbortError`). */
@@ -110,8 +112,10 @@ export class S5Node implements S5APIInterface {
         // whenever there is no identity.
         let timeoutMs: number;
         let signal: AbortSignal | undefined;
+        let offlineMs = Infinity;
         if (typeof timeoutOrOptions === 'object' && timeoutOrOptions !== null) {
             signal = timeoutOrOptions.signal;
+            offlineMs = timeoutOrOptions.offlineMs ?? offlineMs;
             timeoutMs = timeoutOrOptions.timeoutMs ?? 10000;
             headersTimeoutMs = timeoutOrOptions.headersTimeoutMs ?? headersTimeoutMs;
             bodyTimeoutMs = timeoutOrOptions.bodyTimeoutMs ?? bodyTimeoutMs;
@@ -135,6 +139,7 @@ export class S5Node implements S5APIInterface {
         let lastError: string | null = null;
         // Set once every known location has been tried and failed (null = not exhausted).
         let exhaustedSince: number | null = null;
+        let offlineSince: number | null = null;
 
         while (true) {
             throwIfAborted(signal, 'read');
@@ -239,6 +244,15 @@ export class S5Node implements S5APIInterface {
                 // keeps the full budget so a blob whose locations have not propagated yet is
                 // never abandoned early. An untried location appearing also resets the grace.
                 exhaustedSince = null;
+            }
+            // Nobody to ask, and no location known that is still to be tried.
+            if (this.p2p.isConnectedToNetwork === false && known.length === 0) {
+                offlineSince ??= Date.now();
+                if (Date.now() - offlineSince > offlineMs) {
+                    throw new Error(`Blob not found: ${lastError || 'timeout, no peer connected'} (hash: ${hashStr.slice(0, 16)}...)`);
+                }
+            } else {
+                offlineSince = null;
             }
 
             await abortableSleep(10, signal, 'read');

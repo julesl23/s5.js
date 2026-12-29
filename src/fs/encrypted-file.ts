@@ -201,6 +201,8 @@ export interface PieceList {
   padding: number;
   key: Uint8Array;
   pieces: StoredPiece[];
+  /** Length of a film in seconds, as the app states it. For programs that read the list; not needed for reading the file. */
+  duration?: number;
 }
 
 export function encodePieceList(list: PieceList): Uint8Array {
@@ -209,6 +211,7 @@ export function encodePieceList(list: PieceList): Uint8Array {
     encryptedSize: list.encryptedSize,
     padding: list.padding,
     key: bytesToHex(list.key),
+    ...(list.duration !== undefined && { duration: list.duration }),
     pieces: list.pieces.map((p) => ({ hash: bytesToHex(p.hash), size: p.size })),
   });
   return utf8ToBytes(`${LIST_MARK}${LIST_VERSION}\n${json}`);

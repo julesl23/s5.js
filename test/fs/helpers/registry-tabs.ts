@@ -26,16 +26,23 @@ export interface P2PStub {
   crypto: JSCryptoImplementation;
   peers: Map<string, { isConnected: boolean; send: (m: Uint8Array) => void }>;
   sent: Uint8Array[];
+  ask(m: Uint8Array): number;
+  publish(key: string, m: Uint8Array): void;
+  answered(): Promise<boolean>;
+  comeback(): Promise<boolean>;
+  makeSure(): Promise<void>;
 }
 
-/** A P2P stand-in with `connectedPeers` silent peers (they receive, never answer). */
+/** A P2P stand-in with `connectedPeers` peers that have nothing (they receive, and are there). */
 export function makeP2PStub(connectedPeers = 1): P2PStub {
   const sent: Uint8Array[] = [];
   const peers = new Map();
   for (let i = 0; i < connectedPeers; i++) {
     peers.set(`peer-${i}`, { isConnected: true, send: (m: Uint8Array) => sent.push(m) });
   }
-  return { crypto, peers, sent };
+  const ask = (m: Uint8Array) => { for (const p of peers.values()) if (p.isConnected) p.send(m); return [...peers.values()].filter((p) => p.isConnected).length; };
+  const there = async () => [...peers.values()].some((p) => p.isConnected);
+  return { crypto, peers, sent, ask, publish: (_key, m) => void ask(m), answered: there, comeback: there, makeSure: async () => {} };
 }
 
 export interface RegistryTab {

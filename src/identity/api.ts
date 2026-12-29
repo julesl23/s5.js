@@ -22,6 +22,8 @@ import { abortable } from "../util/abortable.js";
 const PORTAL_HEADERS_TIMEOUT_MS = 15000;
 const PORTAL_BODY_TIMEOUT_MS = 120000;
 const PORTAL_UPLOAD_TIMEOUT_MS = 120000;
+/** How long a download waits for a peer while none is connected, before it asks the portals. */
+const PEERLESS_WAIT_MS = 2000;
 
 /**
  * Multihash byte in the blob ID sent to a portal's `/s5/blob/<id>` (`5b 82 <mh> <digest> <size>`).
@@ -1239,9 +1241,7 @@ export class S5APIWithIdentity implements S5APIInterface {
             // A copy: the node rewrites the multihash byte in place.
             const bytes = await this.node.downloadBlobAsBytes(
                 new Uint8Array([MULTIHASH_BLAKE3, ...digest]),
-                signal || opts?.timeoutMs !== undefined || opts?.headersTimeoutMs !== undefined
-                    ? { signal, bodyTimeoutMs: opts?.timeoutMs, headersTimeoutMs: opts?.headersTimeoutMs }
-                    : undefined,
+                { signal, bodyTimeoutMs: opts?.timeoutMs, headersTimeoutMs: opts?.headersTimeoutMs, offlineMs: PEERLESS_WAIT_MS },
             );
             this.blobMisses.delete(key);
             return bytes;

@@ -42,6 +42,30 @@ describe("what is stored", () => {
     }));
   });
 
+  test("T8.18 the length of a film goes into the list if the app gives it, and only then", async () => {
+    const film = pattern(3 * PIECE);
+    const { portal, upload } = await start();
+    const read = readFilm((await upload(film, { duration: 7199.96 })).cid, portal.stored);
+    expect(read.list.duration).toBe(7199.96);
+    expect(read.listText).toMatch(/,"duration":7199.96,"pieces":\[/);
+    expect(same(read.film, film)).toBe(true);
+    // An app reads it as before.
+    const { openFileEncrypted } = await import("../../../src/fs/large-download.js");
+    const s = await session(portal);
+    const cid = (await uploadFileEncrypted(s.api, new Blob([film as BlobPart]), { duration: 1 }, SMALL)).cid;
+    expect(same(new Uint8Array(await new Response((await openFileEncrypted(s.api, cid)).stream as any).arrayBuffer()), film)).toBe(true);
+    // A film in one piece has no list.
+    expect((await upload(pattern(1000), { duration: 5 })).pieces).toBe(1);
+  });
+
+  test("T8.18 a length that is no length is refused before anything is sent", async () => {
+    const { portal, upload } = await start();
+    for (const duration of [NaN, Infinity, 0, -1, "60" as any, null as any]) {
+      expect(await rejection(upload(pattern(3 * PIECE), { duration }))).toBeInstanceOf(RangeError);
+    }
+    expect(portal.requests).toEqual([]);
+  });
+
   test("T4.1 with the real sizes: one file up to 33,554,432 stored bytes, above that 127 chunks per piece", async () => {
     for (const [size, sizes] of [[33552384, [33554432]], [33552385, [33294320, 262160]]] as const) {
       const { portal, api } = await start();

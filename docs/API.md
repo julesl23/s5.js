@@ -281,6 +281,18 @@ s5.onConnectionChange((status) => {
 
 Force reconnection to the S5 network. Closes all existing connections and re-establishes them to the initial peer URIs.
 
+**Since beta.61 S5.js does this by itself,** and an app rarely needs this call:
+
+- A connection that is dead but still looks open (after sleep, or a change of network) is found out: after a minute without any message, when
+  something is asked after 20 s of silence, and at once when the browser reports `online`. A peer then has 5 s to answer.
+- Lost connections are opened again, after 1 s at first, then less and less often, at least once a minute (every 5 minutes for a peer that never answered).
+  `onConnectionChange` reports the loss and the success, not the attempts.
+- Questions of the last 10 s are asked again on the new connection, and a save is sent to each peer again until it has handled it. This holds as long as
+  the page is open.
+- **A save made offline is published as soon as there is a connection,** no longer only with the next save. If another device has saved
+  the same folder meanwhile, the save with the higher revision wins, as always; the other one is lost.
+- `s5.close()` ends all of it.
+
 ```typescript
 async reconnect(): Promise<void>
 ```
@@ -294,20 +306,22 @@ async reconnect(): Promise<void>
 ```typescript
 const s5 = await S5.create({ initialPeers: [...] });
 
-// Detect disconnection and reconnect
-s5.onConnectionChange(async (status) => {
-  if (status === 'disconnected') {
-    try {
-      await s5.reconnect();
-      console.log('Reconnected successfully');
-    } catch (error) {
-      console.error('Reconnection failed:', error.message);
-    }
+// A "Try again" button
+button.onclick = async () => {
+  try {
+    await s5.reconnect();
+  } catch (error) {
+    console.error('Reconnection failed:', error.message); // S5.js goes on trying by itself
   }
-});
+};
 ```
 
+Up to beta.60 this page showed a listener that calls `reconnect()` on every `'disconnected'`. It is not needed any more and can be removed. If
+your app still has it, it does no harm: S5.js then waits for its own next attempt.
+
 #### Manual Reconnection
+
+Not needed since beta.61: S5.js checks its connections itself when a page becomes visible again. For earlier releases:
 
 ```typescript
 // Force reconnect (e.g., when app returns to foreground)
@@ -1423,7 +1437,7 @@ A directory that **cannot be loaded right now** is reported differently from one
 | --- | --- |
 | The parent does not link it — the directory does not exist | `Directory "…" does not exist` (reading a *file* the parent does not hold → `undefined`). With `fresh: true` this is a **certain** absence. |
 | Registry entry exists, but the blob fails to download | `S5DirectoryLoadError`, `retryable: true`, `reason: 'blob-unavailable'` |
-| No local registry entry and **no connected peer** could be asked | `S5DirectoryLoadError`, `retryable: true`, `reason: 'registry-unavailable'` (beta.56) |
+| No local registry entry, and **no connected peer** could be asked or has answered (the latter since beta.61) | `S5DirectoryLoadError`, `retryable: true`, `reason: 'registry-unavailable'` (beta.56) |
 | The parent **links** it, but its registry entry cannot be found | `S5DirectoryLoadError`, `retryable: true`, `reason: 'entry-unavailable'` (beta.56 — was `undefined` / empty) |
 | Every portal answers that it does not store the blob | `S5DirectoryLoadError`, `retryable: false`, `reason: 'blob-not-found'` (beta.57) |
 | A part of a **large** folder's list of entries fails to download | The same two errors, with the folder's path. Saves to that folder fail too and write nothing (beta.58) |
@@ -1788,12 +1802,16 @@ await s5.fs.forgetUpload(file);      // only now
 | `signal` | | Cancels (`S5AbortError`). What is stored stays remembered |
 | `onProgress` | | `state`: `"uploading"`, `"waiting"` (trouble, goes on by itself, `retryInMs`) or `"checking"` (see below) |
 | `parallel` | 3 | Pieces at the same time, 1 to 6. Each needs about 65 MB of memory |
+| `duration` | | Length of a film in seconds, for transcoders (beta.61): they can plan before they have the whole film. Your app has to find it out, see below. Stored only for files in pieces |
 | `resume` | `true` | `false`: forget an unfinished upload of this file and start again with a new key |
 | `giveUpAfterMs` | 600000 | Trouble in a row, without any piece getting through, after which the call fails. A pause the portal asks for (at most 10 minutes) is always waited out, with one more try after it |
 
 The result has `cid` (the full encrypted CID, base64url), `fileSize`, `pieces`, and the fields of `uploadBlobEncrypted`
 (`hash`, `size`, `encryptionKey`, `encryptedBlobHash`, `padding`). **Those fields describe the stored file the CID names.** For a
 film in pieces that is its list of pieces, so `size` is not the size of the film: use `fileSize`.
+
+**Length of a film.** In a browser the `duration` of a `<video>` element gives it, for the formats that browser can play. Leave the option out if it is
+not a finite number.
 
 **Trouble.** Lost connections, a busy portal and slow lines are waited out; only what failed is sent again. When requests
 take too long, it goes on with one piece at a time, for which a little over 1 Mbit/s is enough. The page has to stay open.
@@ -1874,6 +1892,8 @@ newline, and JSON:
 ```json
 {"size":0,"encryptedSize":0,"padding":0,"key":"<64 hex digits>","pieces":[{"hash":"<64 hex digits, BLAKE3>","size":0}]}
 ```
+
+Since beta.61 there can be a `duration` as well: seconds, as stated by the app that uploaded the film, not checked by anybody.
 
 To read it: load the pieces in this order, check size and hash, join them, decrypt with `key`, and keep the first `size` bytes. Ignore
 fields you do not know; refuse other versions. **Programs that do not know this form, every earlier release of S5.js included, get the

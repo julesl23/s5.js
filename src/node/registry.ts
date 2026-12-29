@@ -1,4 +1,4 @@
-import { base64UrlNoPaddingEncode } from "../util/base64.js";
+import { base64UrlNoPaddingDecode, base64UrlNoPaddingEncode } from "../util/base64.js";
 import { debug } from "../util/debug.js";
 import { deserializeRegistryEntry, RegistryEntry, serializeRegistryEntry, verifyRegistryEntry } from "../registry/entry.js";
 import { KeyValueStore } from "../kv/kv.js";
@@ -144,26 +144,26 @@ export class S5RegistryService {
         }
     }
     private broadcastEntry(entry: RegistryEntry): void {
-        const message = serializeRegistryEntry(entry);
-        for (const peer of this.p2p.peers.values()) {
-            if (peer.isConnected) {
-                peer.send(message);
-            }
+        this.p2p.publish(base64UrlNoPaddingEncode(entry.pk), serializeRegistryEntry(entry));
+    }
+
+    /** What is stored here may be out of date from now on: peers can send no news. Every key is asked for again. */
+    connectionLost(): void {
+        this.subs.clear();
+    }
+
+    /** This peer may have news about any key, also about those just written here (the store has these too). Listeners are asked for at once. */
+    connectionOpened(): void {
+        this.subs.clear();
+        this.recentWrites.clear();
+        for (const [key, stream] of this.streams) {
+            if (stream.observed) this.sendRegistryRequest(base64UrlNoPaddingDecode(key));
         }
     }
 
     /** Ask every connected peer; returns how many were asked (0 = nobody could answer). */
     private sendRegistryRequest(pk: Uint8Array): number {
-        const req = this.createRegistryQuery(pk);
-
-        let reached = 0;
-        for (const peer of this.p2p.peers.values()) {
-            if (peer.isConnected) {
-                peer.send(req);
-                reached++;
-            }
-        }
-        return reached;
+        return this.p2p.ask(this.createRegistryQuery(pk));
     }
 
     private createRegistryQuery(pk: Uint8Array): Uint8Array {
@@ -180,7 +180,8 @@ export class S5RegistryService {
      * The protocol has no negative reply — a peer without the entry stays silent — so
      * `undefined` means "no peer we asked has it". With `requireAnswer`, a read that could not
      * ask ANY peer (none connected) and has no local entry rejects with a retryable
-     * `S5RegistryUnavailableError` instead, because that `undefined` would be a guess.
+     * `S5RegistryUnavailableError` instead, because that `undefined` would be a guess. The same if no
+     * peer shows that it has handled the question (beta.61): a connection may be dead and look open.
      */
     async get(pk: Uint8Array, opts?: { requireAnswer?: boolean }): Promise<RegistryEntry | undefined> {
         const key = base64UrlNoPaddingEncode(pk);
@@ -201,6 +202,9 @@ export class S5RegistryService {
             debug.registry(` get() cachedOnlyMode, revision=${entry?.revision ?? 'none'}`);
             return entry;
         }
+
+        // Nothing heard for a while: make sure of the connection before trusting what is stored here.
+        await this.p2p.makeSure();
 
         if (this.subs.has(key)) {
             // Already subscribed - check DB directly
@@ -261,17 +265,23 @@ export class S5RegistryService {
         }
     }
 
-    private answerOrUnavailable(
+    private async answerOrUnavailable(
         entry: RegistryEntry | undefined,
         reached: number,
         pk: Uint8Array,
         opts?: { requireAnswer?: boolean }
-    ): RegistryEntry | undefined {
-        if (entry === undefined && reached === 0 && opts?.requireAnswer) {
-            debug.registry(` get() no local entry and no peer to ask - unavailable`);
-            throw new S5RegistryUnavailableError(undefined, { publicKey: bytesToHex(pk) });
+    ): Promise<RegistryEntry | undefined> {
+        if (entry !== undefined || !opts?.requireAnswer) return entry;
+        // Asked again each time, so that the proof is one for this question, over this connection.
+        const proof = () => {
+            this.sendRegistryRequest(pk);
+            return this.p2p.answered();
+        };
+        if (reached > 0 && ((await proof()) || ((await this.p2p.comeback()) && (await proof())))) {
+            return this.getFromDB(pk);
         }
-        return entry;
+        debug.registry(` get() no local entry and no peer has answered - unavailable`);
+        throw new S5RegistryUnavailableError(undefined, { publicKey: bytesToHex(pk) });
     }
 
     listen(pk: Uint8Array): Subject<RegistryEntry> {

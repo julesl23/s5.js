@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Post-grant releases are summarised below. For exhaustive per-version notes (including production-hardening fixes across beta.2–beta.44), see [`docs/POST_GRANT_UPDATE.md`](docs/POST_GRANT_UPDATE.md).
 
+## [0.9.0-beta.61] - 2026-12-29
+
+Connections that die without a word, for example after a laptop has slept or changed networks. Every earlier release takes
+them for open, and never opens a closed one again unless the app calls `reconnect()`.
+
+### Fixed
+
+- **Dead connections are found out and replaced,** and closed ones are opened again. See [reconnect()](docs/API.md#reconnect).
+- **A save sent into a dead connection reaches the network,** as soon as there is a connection again and while the page is open. Before, it was
+  reported as done and stayed on the device.
+- **"Nobody answered" is no longer taken for "there is nothing".** Reading a folder over a dead connection now ends in `S5DirectoryLoadError` with
+  `reason: 'registry-unavailable'` (retryable), as it did already with no connection at all.
+- **After a loss, folders are asked for again** instead of being read from what the device stored before it.
+- Downloads go to the portal after 2 s while no peer is connected, not after 10 s.
+
+### Added
+
+- `uploadFileEncrypted(file, { duration })`: the length of a film in seconds goes into the list of its pieces, for transcoders. Optional;
+  films stored without it stay valid, and every program that reads lists can read the new ones.
+
+### Changed
+
+- **Remove listeners that call `reconnect()` on `'disconnected'`,** which `docs/API.md` used to recommend; S5.js does it itself, with pauses. If called right
+  after a loss, `reconnect()` now waits for that next attempt.
+- A save made offline is published once there is a connection, not only with the next save.
+- `S5.create()` closes its connections if it fails.
+- `S5.close()` ends all connections for good; the status is `disconnected` at once.
+- Each new connection uses a new temporary key. (Peers forget a client when its old connection ends.)
+
 ## [0.9.0-beta.60] - 2026-12-29
 
 Improvements to large encrypted files after the first test on a real portal: films of up to 4.2 GB came back identical with

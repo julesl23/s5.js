@@ -17,7 +17,10 @@ afterEach(() => { for (const s of opened.splice(0)) s.close?.(); });
 
 async function s5Over(net: FakeNetwork, opts: Record<string, unknown> = {}) {
   const node: any = net.node();
-  node.p2p = { peers: new Map(), getConnectionStatus: () => "connected", onConnectionChange: () => () => {} };
+  node.p2p = {
+    peers: new Map(), getConnectionStatus: () => "connected", onConnectionChange: () => () => {},
+    close() { for (const p of this.peers.values()) p.socket.close(); },
+  };
   const authStore = await MemoryLevelStore.open();
   const s5 = new (S5 as any)({
     node,
