@@ -322,6 +322,8 @@ Expected output: 10/10 tests passing
 - **Copies and thumbnails of encrypted files**: beta.57 and earlier stored them unencrypted (`copyDirectory`, `putImage`,
   `getThumbnail`). Since beta.58 they are encrypted. Replacing an old one does not remove it from the portal. See
   [Readable copies and thumbnails](https://github.com/julesl23/s5.js/blob/main/docs/API.md#readable-copies-and-thumbnails-from-earlier-releases)
+- **Files over 32 MiB**: portals refuse them in one upload. Use `fs.uploadFileEncrypted(file)` (beta.59); see
+  [Large encrypted files](https://github.com/julesl23/s5.js/blob/main/docs/API.md#large-encrypted-files-beta59)
 - **Your own encryption keys**: never use one twice, neither for two files nor for two saves of one file. Leave `key` out,
   and the library makes a new one for every save. See [Encryption Key Storage](https://github.com/julesl23/s5.js/blob/main/docs/API.md#encryption-key-storage)
 - **File names cut in the middle of an emoji** (`title.slice(0, 16)`) are refused for new files and folders since beta.58.

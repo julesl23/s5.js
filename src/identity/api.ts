@@ -4,7 +4,7 @@ import { portalAccountRegister } from "../account/register.js";
 import type { PortalAuthOptions } from "../account/portal-request.js";
 import { S5Portal } from "../account/portal.js";
 import { CryptoImplementation } from "../api/crypto.js";
-import { S5APIInterface } from "../api/s5.js";
+import { DownloadBlobOptions, S5APIInterface, LocalRecords, UploadBlobOptions } from "../api/s5.js";
 import { BlobIdentifier } from "../identifier/blob.js";
 import { KeyValueStore } from "../kv/kv.js";
 import { S5Node } from "../node/node.js";
@@ -82,6 +82,8 @@ import {
     classifyStatus,
     parseRetryAfter,
     portalCooldownRemaining,
+    portalRequestBegins,
+    recordPortalAbort,
     recordPortalBusy,
     recordPortalSuccess,
     recordPortalTransient,
@@ -130,6 +132,8 @@ interface PendingAccount {
 }
 
 const PENDING_ACCOUNTS_KEY_TWEAK = 0x70;
+const LOCAL_RECORDS_KEY_TWEAK = 0x71;
+const LOCAL_RECORDS_NAME_TWEAK = 0x72;
 
 function emptyAccounts(): any {
     return { 'accounts': {}, 'active': [] as string[], 'uploadOrder': { 'default': [] as string[] } };
@@ -885,6 +889,28 @@ export class S5APIWithIdentity implements S5APIInterface {
         if (kept.length !== list.length) await this.writePendingAccounts(kept);
     }
 
+    /** Records of this identity on this device, sealed like the pending accounts. */
+    get localRecords(): LocalRecords | undefined {
+        const store = this.authStore;
+        // Without a step no other tab can come between, or without removal, nothing can be kept safely.
+        if (!store.putIfNewer || !store.delete) return undefined;
+        const { crypto, identity } = this;
+        const nameKey = deriveHashInt(identity.hiddenDBKey, LOCAL_RECORDS_NAME_TWEAK, crypto);
+        const sealKey = deriveHashInt(identity.hiddenDBKey, LOCAL_RECORDS_KEY_TWEAK, crypto);
+        const hide = (text: string) => bytesToHex(crypto.hashBlake3Sync(concatBytes(nameKey, utf8ToBytes(text)))).slice(0, 48);
+        const prefix = `identity_local_v1_${hide('').slice(0, 24)}_`;
+        const keyOf = (name: string) => utf8ToBytes(prefix + name);
+        return {
+            hide,
+            get: (name) => store.get(keyOf(name)),
+            putIf: (name, value, allowed) => store.putIfNewer!(keyOf(name), value, allowed, { durable: true }),
+            delete: (name) => store.delete!(keyOf(name)),
+            seal: (content) => encryptMutableBytes(content, sealKey, crypto),
+            unseal: (sealed) => decryptMutableBytes(sealed, sealKey, crypto),
+            randomId: () => bytesToHex(crypto.generateSecureRandomBytes(16)),
+        };
+    }
+
     /**
      * Set portal auth token for immediate use in current session.
      * This does NOT persist the token - use storePortalCredentials() for persistence.
@@ -930,31 +956,27 @@ export class S5APIWithIdentity implements S5APIInterface {
      * `S5PortalError` carrying the status, the portal, the reason, `retryAfterMs` and the
      * per-portal `attempts`.
      */
-    async uploadBlob(blob: Blob, opts?: { signal?: AbortSignal }): Promise<BlobIdentifier> {
+    async uploadBlob(blob: Blob, opts?: UploadBlobOptions): Promise<BlobIdentifier> {
         this.assertOpen();
         const signal = opts?.signal;
         throwIfAborted(signal, 'write');
-        if (Object.keys(this.accountConfigs).length == 0) {
-            // While the account record cannot be read there is no portal account to upload with:
-            // say so with the same typed, retryable error every refused account write uses.
-            if (this.ssState === 'unavailable') {
-                throw this.ssError ?? new S5StorageServicesUnavailableError();
-            }
-            throw new Error("No portals available for upload");
-        }
-        const blake3Hash = await this.crypto.hashBlake3Blob(blob);
+        this.assertHasPortal();
+        const blake3Hash = opts?.hash ?? await this.crypto.hashBlake3Blob(blob);
         const expectedBlobIdentifier = new BlobIdentifier(concatBytes(new Uint8Array([MULTIHASH_BLAKE3]), blake3Hash), blob.size);
 
-        const portals = Object.values(this.accountConfigs);
+        const portals = Object.values(this.accountConfigs).filter(p => opts?.portal === undefined || p.host === opts.portal);
+        if (portals.length === 0) throw new Error("No portals available for upload");
         debug.upload(' Portal: Starting upload', {
             blobSize: blob.size,
             portalsAvailable: portals.length,
-            maxAttemptsPerPortal: this.portalRetry.maxAttemptsPerPortal,
+            maxAttemptsPerPortal: opts?.maxAttempts ?? this.portalRetry.maxAttemptsPerPortal,
             expectedHash: Array.from(blake3Hash.slice(0, 8)).map(b => b.toString(16).padStart(2, '0')).join('')
         });
 
-        // Get blob bytes for caching after successful upload
-        const blobBytes = new Uint8Array(await blob.arrayBuffer());
+        // The bytes are kept after a successful upload, unless the caller does not want that: then the
+        // blob is sent as it is, without a copy in memory.
+        const blobBytes = opts?.cache === false ? undefined : new Uint8Array(await blob.arrayBuffer());
+        const maxAttempts = opts?.maxAttempts ?? this.portalRetry.maxAttemptsPerPortal;
 
         const attempts: PortalAttempt[] = [];
         let busyRetryAfterMs: number | undefined;
@@ -978,25 +1000,26 @@ export class S5APIWithIdentity implements S5APIInterface {
                 continue;
             }
 
-            for (let attempt = 1; attempt <= this.portalRetry.maxAttemptsPerPortal; attempt++) {
-                const outcome = await this.uploadOnce(portal, blobBytes, expectedBlobIdentifier, signal);
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                const began = portalRequestBegins();
+                const outcome = await this.uploadOnce(portal, blobBytes ?? blob, expectedBlobIdentifier, signal, opts?.timeoutMs);
                 if (outcome.kind === 'aborted') {
                     // The portal keeps working on an abandoned request: back off from it (K14).
-                    recordPortalTransient(host, 'upload', this.portalRetry);
+                    recordPortalAbort(host, 'upload', began, this.portalRetry);
                     throw new S5AbortError('write', signal?.reason);
                 }
                 if (outcome.kind === 'ok') {
-                    recordPortalSuccess(host, 'upload');
+                    recordPortalSuccess(host, 'upload', began);
                     // CRITICAL: Cache the blob content for immediate read-your-writes consistency
                     // This prevents 404s when P2P network hasn't propagated the new blob yet
                     const key = digestKey(expectedBlobIdentifier.hash);
-                    this.setBlobInCache(key, blobBytes);
+                    if (blobBytes) this.setBlobInCache(key, blobBytes);
                     this.blobMisses.delete(key); // it exists now
                     debug.upload(' Portal: Upload successful', {
                         portal: host,
                         attempt,
                         verified: true,
-                        cached: true,
+                        cached: blobBytes !== undefined,
                     });
                     return expectedBlobIdentifier;
                 }
@@ -1006,23 +1029,23 @@ export class S5APIWithIdentity implements S5APIInterface {
                 debug.upload(' Portal: Upload attempt failed', { portal: host, attempt, kind: outcome.kind, status: outcome.status });
 
                 if (outcome.kind === 'busy') {
-                    noteBusy(recordPortalBusy(host, 'upload', outcome.status, outcome.retryAfterMs, this.portalRetry), outcome.status);
+                    noteBusy(recordPortalBusy(host, 'upload', outcome.status, outcome.retryAfterMs, this.portalRetry, began), outcome.status);
                     break;
                 }
                 if (outcome.kind === 'transient' || outcome.kind === 'timeout') {
                     lastFinal = 'transient';
                     if (outcome.retryAfterMs !== undefined && outcome.retryAfterMs > this.portalRetry.maxDelayMs) {
                         // The portal asked for a wait longer than we may hold the caller: stop and report.
-                        noteBusy(recordPortalBusy(host, 'upload', outcome.status, outcome.retryAfterMs, this.portalRetry), outcome.status);
+                        noteBusy(recordPortalBusy(host, 'upload', outcome.status, outcome.retryAfterMs, this.portalRetry, began), outcome.status);
                         break;
                     }
-                    const cooldown = recordPortalTransient(host, 'upload', this.portalRetry);
+                    const cooldown = recordPortalTransient(host, 'upload', this.portalRetry, began);
                     if (cooldown !== undefined) {
                         // Second transient failure in a row: treat the portal as busy.
                         noteBusy(cooldown, outcome.status);
                         break;
                     }
-                    if (attempt < this.portalRetry.maxAttemptsPerPortal) {
+                    if (attempt < maxAttempts) {
                         const wait = Math.max(backoffDelay(attempt, this.portalRetry), outcome.retryAfterMs ?? 0);
                         await abortableSleep(wait, signal, 'write');
                         continue;
@@ -1041,12 +1064,29 @@ export class S5APIWithIdentity implements S5APIInterface {
         });
     }
 
+    private assertHasPortal(): void {
+        if (Object.keys(this.accountConfigs).length > 0) return;
+        // While the account record cannot be read there is no portal account to upload with:
+        // say so with the same typed, retryable error every refused account write uses.
+        if (this.ssState === 'unavailable') {
+            throw this.ssError ?? new S5StorageServicesUnavailableError();
+        }
+        throw new Error("No portals available for upload");
+    }
+
+    /** Hosts of the portals uploads go to, in the order they are tried. */
+    uploadHosts(): string[] {
+        this.assertHasPortal();
+        return [...new Set(Object.values(this.accountConfigs).map(p => p.host))];
+    }
+
     /** One upload request to one portal, classified. Bounded end to end (headers and body). */
     private async uploadOnce(
         portal: S5Portal,
-        blobBytes: Uint8Array,
+        content: Uint8Array | Blob,
         expected: BlobIdentifier,
         signal?: AbortSignal,
+        timeoutMs: number = PORTAL_UPLOAD_TIMEOUT_MS,
     ): Promise<
         | { kind: 'ok' }
         | { kind: 'aborted' }
@@ -1054,7 +1094,7 @@ export class S5APIWithIdentity implements S5APIInterface {
     > {
         // Get environment-appropriate HTTP client
         const { fetch, FormData } = await this.getHttpClient();
-        const file = new File([blobBytes as BlobPart], 'file', { type: 'application/octet-stream' });
+        const file = new File([content as BlobPart], 'file', { type: 'application/octet-stream' });
         const formData = new FormData();
         formData.append('file', file);
 
@@ -1065,8 +1105,8 @@ export class S5APIWithIdentity implements S5APIInterface {
         // was read after the timer had been cleared. Generous: uploads are legitimately slow.
         const controller = new AbortController();
         const timer = setTimeout(
-            () => controller.abort(new Error(`portal upload timeout after ${PORTAL_UPLOAD_TIMEOUT_MS}ms`)),
-            PORTAL_UPLOAD_TIMEOUT_MS
+            () => controller.abort(new Error(`portal upload timeout after ${timeoutMs}ms`)),
+            timeoutMs
         );
         const unlink = linkAbort(signal, controller);
         const failed = (status?: number) =>
@@ -1170,15 +1210,17 @@ export class S5APIWithIdentity implements S5APIInterface {
      *   "not stored here" (`404` + `X-S5-Blob-Status: not-found`); P2P is never authoritative;
      * - `S5BlobUnavailableError` (retryable, `retryAfterMs`) — anything else.
      * `bypassCache` skips both caches (for callers whose question is "does the network have it now").
+     * `cache: false` does the same and also keeps nothing (for large pieces that are read once).
      */
-    async downloadBlobAsBytes(hash: Uint8Array, opts?: { bypassCache?: boolean; signal?: AbortSignal }): Promise<Uint8Array> {
+    async downloadBlobAsBytes(hash: Uint8Array, opts?: DownloadBlobOptions): Promise<Uint8Array> {
         const signal = opts?.signal;
         throwIfAborted(signal, 'read');
         const key = digestKey(hash);
         const digest = hash.length === 33 ? hash.slice(1) : hash.slice();
         const cid = new BlobIdentifier(new Uint8Array([PORTAL_BLOB_ID_MULTIHASH, ...digest]), 0).toBase58();
 
-        if (!opts?.bypassCache) {
+        const keep = opts?.cache !== false;
+        if (keep && !opts?.bypassCache) {
             // CRITICAL: Check blob cache FIRST for read-your-writes consistency
             const cached = this.getBlobFromCache(key);
             if (cached) {
@@ -1197,7 +1239,7 @@ export class S5APIWithIdentity implements S5APIInterface {
             // A copy: the node rewrites the multihash byte in place.
             const bytes = await this.node.downloadBlobAsBytes(
                 new Uint8Array([MULTIHASH_BLAKE3, ...digest]),
-                signal ? { signal } : undefined,
+                signal || opts?.timeoutMs !== undefined ? { signal, bodyTimeoutMs: opts?.timeoutMs } : undefined,
             );
             this.blobMisses.delete(key);
             return bytes;
@@ -1223,14 +1265,15 @@ export class S5APIWithIdentity implements S5APIInterface {
                 continue;
             }
             throwIfAborted(signal, 'read');
-            const r = await this.portalDownloadOnce(portal, cid, digest, signal);
+            const began = portalRequestBegins();
+            const r = await this.portalDownloadOnce(portal, cid, digest, signal, opts?.timeoutMs);
             if (r.kind === 'aborted') {
-                recordPortalTransient(host, 'download', this.portalRetry); // K14
+                recordPortalAbort(host, 'download', began, this.portalRetry); // K14
                 throw new S5AbortError('read', signal?.reason);
             }
             if (r.kind === 'ok') {
-                recordPortalSuccess(host, 'download');
-                this.setBlobInCache(key, r.bytes);
+                recordPortalSuccess(host, 'download', began);
+                if (keep) this.setBlobInCache(key, r.bytes);
                 this.blobMisses.delete(key);
                 debug.download(' Portal fallback SUCCESS', { portal: host, size: r.bytes.length, verified: true });
                 return r.bytes;
@@ -1251,7 +1294,7 @@ export class S5APIWithIdentity implements S5APIInterface {
                 const cooldown = recordPortalTransient(host, 'download', this.portalRetry);
                 if (cooldown !== undefined) noteBusy(cooldown);
             } else if (r.kind === 'not-found') {
-                recordPortalSuccess(host, 'download'); // it answered promptly and definitively
+                recordPortalSuccess(host, 'download', began); // it answered promptly and definitively
             }
         }
 
@@ -1261,13 +1304,14 @@ export class S5APIWithIdentity implements S5APIInterface {
         // Every portal busy: nothing can help before its cool-down ends, so remember the miss that
         // long. Authoritative "not stored": the longer TTL. Any other mix: the short TTL, or the
         // earliest cool-down end if sooner.
-        const ttl = notFound
+        // Nothing is remembered with `cache: false`: only a busy portal is a reason to wait then.
+        const ttl = !keep ? busyRetryAfterMs ?? 0 : notFound
             ? this.blobMissOptions.notFoundTtlMs
             : allBusy && busyRetryAfterMs !== undefined
                 ? busyRetryAfterMs
                 : Math.min(this.blobMissOptions.unavailableTtlMs, busyRetryAfterMs ?? Infinity);
         const miss: BlobMiss = { until: Date.now() + ttl, notFound, cid, attempts };
-        this.rememberBlobMiss(key, miss);
+        if (keep) this.rememberBlobMiss(key, miss);
         throw this.blobMissError(miss, false);
     }
 
@@ -1314,6 +1358,7 @@ export class S5APIWithIdentity implements S5APIInterface {
         cid: string,
         digest: Uint8Array,
         signal?: AbortSignal,
+        bodyTimeoutMs: number = PORTAL_BODY_TIMEOUT_MS,
     ): Promise<
         | { kind: 'ok'; bytes: Uint8Array }
         | { kind: 'aborted' }
@@ -1342,8 +1387,8 @@ export class S5APIWithIdentity implements S5APIInterface {
             headersTimer = undefined;
             if (res.ok) {
                 bodyTimer = setTimeout(
-                    () => controller.abort(new Error(`portal body timeout after ${PORTAL_BODY_TIMEOUT_MS}ms`)),
-                    PORTAL_BODY_TIMEOUT_MS
+                    () => controller.abort(new Error(`portal body timeout after ${bodyTimeoutMs}ms`)),
+                    bodyTimeoutMs
                 );
                 let bytes: Uint8Array;
                 try {

@@ -15,6 +15,9 @@
  *    by a success.
  *  - Cool-downs are scoped by (host, operation) — a slow missing-blob lookup on the download path
  *    must not block uploads — except 429, which is host-wide.
+ *  - Requests that run at the same time (beta.59): a success does not end a cool-down that began after its
+ *    request was sent; requests cancelled together count as one failure, and uploads refused together as one
+ *    busy outcome (not 2, 4, 8 s for one moment of trouble).
  *  - The state is module-level, keyed by host: every API instance in this JS realm shares it
  *    (it survives an identity switch). It is not shared across browser tabs.
  */
@@ -73,6 +76,21 @@ interface CooldownState {
   level: number;
   /** Consecutive transient failures, across calls (a second one counts as busy). */
   transientStreak: number;
+  /** When (see `events`) the last cool-down was recorded, `level` rose, a cancelled request was last counted. */
+  busyAt: number;
+  raisedAt: number;
+  abortCountedAt: number;
+}
+
+/**
+ * Counts requests sent and outcomes recorded, to tell which came first. Not the clock: two things in
+ * one millisecond have an order too.
+ */
+let events = 0;
+
+/** Call just before a request is sent; hand the result to the `record…` functions. */
+export function portalRequestBegins(): number {
+  return ++events;
 }
 
 const states = new Map<string, CooldownState>();
@@ -85,7 +103,7 @@ function keyOf(host: string, op: PortalOperation | typeof HOST_WIDE): string {
 function stateOf(key: string): CooldownState {
   let s = states.get(key);
   if (!s) {
-    s = { until: 0, level: 0, transientStreak: 0 };
+    s = { until: 0, level: 0, transientStreak: 0, busyAt: 0, raisedAt: 0, abortCountedAt: 0 };
     states.set(key, s);
   }
   return s;
@@ -100,19 +118,25 @@ export function portalCooldownRemaining(host: string, op: PortalOperation, now =
 
 /**
  * Record a busy outcome and start the cool-down. Returns its length in ms: `Retry-After` when
- * given (capped), otherwise the adaptive length for this streak.
+ * given (capped), otherwise the adaptive length for this streak. With `began`, a request that was
+ * already running when the streak last grew does not make it grow again: the same incident.
  */
 export function recordPortalBusy(
   host: string,
   op: PortalOperation,
   status: number | undefined,
   retryAfterMs: number | undefined,
-  options?: PortalRetryOptions
+  options?: PortalRetryOptions,
+  began?: number
 ): number {
   const policy = resolvePortalRetry(options);
   const s = stateOf(keyOf(host, status === 429 ? HOST_WIDE : op));
-  s.level += 1;
   s.transientStreak = 0;
+  s.busyAt = ++events;
+  if (began === undefined || s.raisedAt < began) {
+    s.level += 1;
+    s.raisedAt = s.busyAt;
+  }
   const adaptive = Math.min(policy.maxCooldownMs, policy.minCooldownMs * 2 ** (s.level - 1));
   const ms = retryAfterMs !== undefined ? Math.min(retryAfterMs, policy.maxRetryAfterMs) : adaptive;
   s.until = Math.max(s.until, Date.now() + ms);
@@ -126,18 +150,42 @@ export function recordPortalBusy(
 export function recordPortalTransient(
   host: string,
   op: PortalOperation,
-  options?: PortalRetryOptions
+  options?: PortalRetryOptions,
+  began?: number
 ): number | undefined {
   const s = stateOf(keyOf(host, op));
   s.transientStreak += 1;
-  if (s.transientStreak >= 2) return recordPortalBusy(host, op, undefined, undefined, options);
+  if (s.transientStreak >= 2) return recordPortalBusy(host, op, undefined, undefined, options, began);
   return undefined;
 }
 
-/** A success clears this operation's cool-down state (and a host-wide one). */
-export function recordPortalSuccess(host: string, op: PortalOperation): void {
-  states.delete(keyOf(host, op));
-  states.delete(keyOf(host, HOST_WIDE));
+/**
+ * Record a request the caller cancelled. The portal goes on working on it, so it counts as a transient
+ * failure; but all requests that were running when one was cancelled count together as ONE: stopping an
+ * upload of several pieces must not refuse the next save.
+ */
+export function recordPortalAbort(
+  host: string,
+  op: PortalOperation,
+  began: number,
+  options?: PortalRetryOptions
+): void {
+  const s = stateOf(keyOf(host, op));
+  if (s.abortCountedAt > began) return;
+  s.abortCountedAt = ++events;
+  recordPortalTransient(host, op, options, began);
+}
+
+/**
+ * A success clears this operation's cool-down state (and a host-wide one). Not a cool-down that began
+ * after this request was sent (`began`): the portal's newer word counts, above all its `Retry-After`.
+ */
+export function recordPortalSuccess(host: string, op: PortalOperation, began?: number): void {
+  for (const key of [keyOf(host, op), keyOf(host, HOST_WIDE)]) {
+    const s = states.get(key);
+    if (s && began !== undefined && s.busyAt > began && s.until > Date.now()) continue;
+    states.delete(key);
+  }
 }
 
 /** Test-only: forget all cool-down state. */

@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Post-grant releases are summarised below. For exhaustive per-version notes (including production-hardening fixes across beta.2–beta.44), see [`docs/POST_GRANT_UPDATE.md`](docs/POST_GRANT_UPDATE.md).
 
+## [0.9.0-beta.59] - 2026-12-24
+
+Large encrypted files. Test version: tested against simulated portals, not yet against a real one.
+
+### Added
+
+- **`fs.uploadFileEncrypted(file)` stores encrypted files of any size,** in pieces of up to 33 MB over the ordinary upload; portals
+  need no change. With progress and cancelling. Lost connections, busy portals and slow lines are waited out; an
+  upload goes on after the browser was closed (in Node only with a storage that lasts).
+  `fs.openFileEncrypted(cid)` reads them as a stream, `fs.forgetUpload(file)` removes what the device remembers.
+  New error `S5EncryptedFileError`. See
+  [Large encrypted files](docs/API.md#large-encrypted-files-beta59).
+- **New stored form, only for files over 32 MiB:** the CID names an encrypted list of the pieces. Programs that do not know it get
+  the list instead of the film, so **update what reads the films first.**
+- `KeyValueStore.delete` (optional); options for `uploadBlob` and `downloadBlobAsBytes`.
+
+### Fixed
+
+- **`uploadBlobEncrypted` with a size that is an exact multiple of 262,144 bytes** stored a last chunk that was too large, and
+  `downloadAndDecryptBlob` and other readers failed with `invalid tag`. Nothing is lost: files stored that way
+  can now be read by both calls. `fs.put` was not affected.
+- Sizes from 2,147,483,648 bytes on were wrong in CIDs. No stored file can have one, portals take 32 MiB.
+- An upload that succeeds no longer ends a pause the portal asked for while the upload was running. Requests cancelled together
+  count as one failure, and uploads a busy portal refuses together as one refusal: the pause before the next save is then 2 s, no longer
+  up to 60 s.
+- A cancelled wait no longer keeps a Node process alive.
+- `docs/API.md` gave `0x01` as the algorithm byte of encrypted CIDs; it is `0xa6`.
+
 ## [0.9.0-beta.58] - 2026-12-22
 
 Large folders. **Update every program that writes, and pin this version exactly.**

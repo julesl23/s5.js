@@ -77,6 +77,22 @@ describe("IDBStore.putIfNewer", () => {
   });
 });
 
+describe("IDBStore.putIfNewer, durable", () => {
+  test("T1.6 asks the browser to write to the disk before it answers, only if the caller wants it", async () => {
+    const store = await IDBStore.open(`durable-${Math.random()}`);
+    const db = (store as any).db;
+    const asked: string[] = [];
+    (store as any).db = new Proxy(db, {
+      get: (t, p) => p !== "transaction" ? t[p] : (...a: any[]) => { const tx = t.transaction(...a); asked.push(tx.durability); return tx; },
+    });
+    const key = new Uint8Array([1]), always = () => true;
+    await store.putIfNewer(key, new Uint8Array([1]), always);
+    await store.putIfNewer(key, new Uint8Array([2]), always, { durable: true });
+    expect(asked).toEqual(["default", "strict"]);
+    expect(await store.get(key)).toEqual(new Uint8Array([2]));
+  });
+});
+
 describe("IDBStore.putIfNewer when the write itself fails", () => {
   test("T1.5 the call rejects and the aborted transaction leaves no unhandled rejection", async () => {
     const [a] = await twoConnections();

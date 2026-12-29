@@ -382,3 +382,38 @@ export function surfacesLoadError(e: unknown): boolean {
 export function isS5PathNotFoundError(e: unknown): boolean {
   return typeof e === "object" && e !== null && (e as { code?: unknown }).code === "S5_PATH_NOT_FOUND";
 }
+
+export type S5EncryptedFileReason =
+  | "invalid-cid"
+  | "unknown-version"
+  | "damaged"
+  | "file-changed"
+  | "already-uploading";
+
+/**
+ * A large encrypted file cannot be read or uploaded (beta.59). Repeating the same call does not help:
+ * - `'invalid-cid'`: not the CID of an encrypted file;
+ * - `'unknown-version'`: stored in pieces by a newer version; the app has to be updated;
+ * - `'damaged'`: wrong key, changed bytes, or a list of pieces that cannot be right;
+ * - `'file-changed'`: the file on the disk is not the one the upload started with; start again;
+ * - `'already-uploading'`: this file is being uploaded by another call right now.
+ * Portal trouble is reported by the portal errors instead. Messages never contain a CID or a key.
+ */
+export class S5EncryptedFileError extends Error {
+  readonly retryable = false;
+  /** Stable, bundle-independent discriminator (prefer over `instanceof`). */
+  readonly code = "S5_ENCRYPTED_FILE";
+  readonly reason: S5EncryptedFileReason;
+
+  constructor(message: string, reason: S5EncryptedFileReason) {
+    super(message);
+    this.name = "S5EncryptedFileError";
+    this.reason = reason;
+    Object.setPrototypeOf(this, S5EncryptedFileError.prototype);
+  }
+}
+
+/** Type guard for the encrypted-file error (bundle-safe). */
+export function isS5EncryptedFileError(e: unknown): e is S5EncryptedFileError {
+  return typeof e === "object" && e !== null && (e as { code?: unknown }).code === "S5_ENCRYPTED_FILE";
+}

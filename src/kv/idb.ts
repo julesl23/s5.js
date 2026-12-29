@@ -25,6 +25,9 @@ export class IDBStore implements KeyValueStore {
     async contains(key: Uint8Array): Promise<boolean> {
         return (await this.get(key)) !== undefined;
     }
+    async delete(key: Uint8Array): Promise<void> {
+        await this.db.delete("kv", Array.from(key));
+    }
 
     /**
      * One `readwrite` transaction: get, compare, put. IndexedDB serialises readwrite
@@ -35,8 +38,10 @@ export class IDBStore implements KeyValueStore {
         key: Uint8Array,
         value: Uint8Array,
         isNewer: (existing: Uint8Array | undefined) => boolean,
+        opts?: { durable?: boolean },
     ): Promise<boolean> {
-        const tx = this.db.transaction("kv", "readwrite");
+        // By default browsers answer when the system has the data, which is before it is on the disk.
+        const tx = this.db.transaction("kv", "readwrite", opts?.durable ? { durability: "strict" } : undefined);
         const k = Array.from(key);
         let newer: boolean;
         try {

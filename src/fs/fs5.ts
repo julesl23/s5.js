@@ -26,8 +26,9 @@ import {
 } from "./errors.js";
 import { concatBytes, bytesToHex } from "@noble/hashes/utils";
 import { encodeLittleEndian } from "../util/little_endian.js";
-import { BlobIdentifier } from "../identifier/blob.js";
-import { padFileSize } from "../encryption/padding.js";
+import { encryptChunks, layoutOf } from "./encrypted-file.js";
+import { forgetUpload, uploadFileEncrypted, type UploadFileOptions, type UploadedFile } from "./large-upload.js";
+import { openFileEncrypted, type EncryptedFile, type OpenFileOptions } from "./large-download.js";
 import {
   PutOptions,
   ListResult,
@@ -977,10 +978,10 @@ export class FS5 {
     // Decrypt each chunk
     for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex++) {
       const chunkStart = chunkIndex * (maxChunkSize + 16); // +16 for poly1305 tag
-      const chunkEnd = Math.min(
-        (chunkIndex + 1) * (maxChunkSize + 16),
-        encryptedData.length
-      );
+      // The last chunk is all that is left: up to beta.58, `uploadBlobEncrypted` put the padding on top
+      // of a last chunk that was full already (sizes that are an exact multiple of 262,144 bytes).
+      const chunkEnd =
+        chunkIndex === chunkCount - 1 ? encryptedData.length : (chunkIndex + 1) * (maxChunkSize + 16);
       const encryptedChunk = encryptedData.slice(chunkStart, chunkEnd);
 
       const decrypted = await this.api.crypto.decryptXChaCha20Poly1305(
@@ -1048,86 +1049,49 @@ export class FS5 {
     };
   }
 
+  /**
+   * Encrypt a blob with a new key and store it in ONE upload. Portals take at most 33,554,432 bytes
+   * (33,552,384 before encryption); use `uploadFileEncrypted` for everything that may be larger.
+   */
   public async uploadBlobEncrypted(
     blob: Blob
   ): Promise<{ hash: Uint8Array; size: number; encryptionKey: Uint8Array; encryptedBlobHash: Uint8Array; padding: number }> {
-    const plaintextBlake3Hash = await this.api.crypto.hashBlake3Blob(blob);
-    const size = blob.size;
-    const plaintextBlobIdentifier = new BlobIdentifier(
-      new Uint8Array([MULTIHASH_BLAKE3, ...plaintextBlake3Hash]),
-      size
-    );
-
-    const maxChunkSizeAsPowerOf2 = 18;
-    const maxChunkSize = 262144; // 256 KiB
-    const chunkCount = Math.ceil(size / maxChunkSize);
-    const totalSizeWithEncryptionOverhead = size + chunkCount * 16;
-    let padding =
-      padFileSize(totalSizeWithEncryptionOverhead) -
-      totalSizeWithEncryptionOverhead;
-    const lastChunkSize = size % maxChunkSize;
-    if (padding + lastChunkSize >= maxChunkSize) {
-      padding = maxChunkSize - lastChunkSize;
-    }
-
+    const hash = await this.api.crypto.hashBlake3Blob(blob);
+    const layout = layoutOf(blob.size);
     const encryptionKey = this.api.crypto.generateSecureRandomBytes(32);
-
-    let encryptedBlob = new Blob();
-
-    for (let chunkIndex = 0; chunkIndex < chunkCount - 1; chunkIndex++) {
-      const plaintext = new Uint8Array(
-        await blob
-          .slice(chunkIndex * maxChunkSize, (chunkIndex + 1) * maxChunkSize)
-          .arrayBuffer()
-      );
-      const encrypted = await this.api.crypto.encryptXChaCha20Poly1305(
-        encryptionKey,
-        encodeLittleEndian(chunkIndex, 24),
-        plaintext
-      );
-      encryptedBlob = new Blob([encryptedBlob as BlobPart, encrypted as BlobPart]);
-    }
-    const lastChunkPlaintext = new Uint8Array([
-      ...new Uint8Array(
-        await blob.slice((chunkCount - 1) * maxChunkSize).arrayBuffer()
-      ),
-      ...new Uint8Array(padding),
-    ]);
-
-    const lastChunkEncrypted = await this.api.crypto.encryptXChaCha20Poly1305(
-      encryptionKey,
-      encodeLittleEndian(chunkCount - 1, 24),
-      lastChunkPlaintext
-    );
-    encryptedBlob = new Blob([encryptedBlob as BlobPart, lastChunkEncrypted as BlobPart]);
-
-    const encryptedBlobIdentifier = await this.api.uploadBlob(encryptedBlob);
-
-    const plaintextCID = new Uint8Array([
-      0x26,
-      ...plaintextBlobIdentifier.toBytes().subarray(2),
-    ]);
-    plaintextCID[1] = 0x1f;
-
-    const cidTypeEncryptedStatic = 0xae;
-    const encryptedCIDBytes = new Uint8Array([
-      cidTypeEncryptedStatic,
-      ENCRYPTION_ALGORITHM_XCHACHA20POLY1305,
-      maxChunkSizeAsPowerOf2,
-      0x1f,
-      ...encryptedBlobIdentifier.hash.subarray(1),
-      ...encryptionKey,
-      ...encodeLittleEndian(padding, 4),
-      ...plaintextCID,
-    ]);
-
+    const encrypted = await encryptChunks(this.api.crypto, blob, encryptionKey, layout, 0, layout.chunks);
+    const encryptedBlobIdentifier = await this.api.uploadBlob(encrypted.blob);
     return {
-      hash: plaintextBlake3Hash,
-      size: size,
-      encryptionKey: encryptionKey,
+      hash,
+      size: blob.size,
+      encryptionKey,
       encryptedBlobHash: encryptedBlobIdentifier.hash.subarray(1),
-      padding: padding,
+      padding: layout.padding,
     };
+  }
+
+  /**
+   * Encrypt a file of any size with a new key and store it. The file is read, encrypted and sent
+   * piece by piece (33 MB each) and never as a whole in memory. Lost connections and a busy portal are waited
+   * out. After a restart, the same call with the same `File` goes on where it stopped.
+   *
+   * The CID contains the key. Call `forgetUpload(file)` once your app has saved the CID.
+   */
+  public uploadFileEncrypted(file: Blob, options?: UploadFileOptions): Promise<UploadedFile> {
+    return uploadFileEncrypted(this.api, file, options);
+  }
+
+  /** Remove what this device remembers about an upload of `file`, finished or not. */
+  public forgetUpload(file: Blob): Promise<void> {
+    return forgetUpload(this.api, file);
+  }
+
+  /**
+   * Read a file stored by `uploadFileEncrypted` or `uploadBlobEncrypted`, given its full encrypted CID,
+   * as a stream. A piece is loaded when the reader needs it.
+   */
+  public openFileEncrypted(cid: string | Uint8Array, options?: OpenFileOptions): Promise<EncryptedFile> {
+    return openFileEncrypted(this.api, cid, options);
   }
 
   async createDirectory(path: string, name: string): Promise<DirRef> {

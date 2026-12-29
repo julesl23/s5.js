@@ -65,6 +65,8 @@
     - [File Management](#file-management)
     - [Batch Operations with Progress](#batch-operations-with-progress)
     - [Clean-up Operations](#clean-up-operations)
+  - [Blob Upload Methods](#blob-upload-methods)
+    - [Large encrypted files](#large-encrypted-files-beta59)
   - [Integration with FS5 Class Methods](#integration-with-fs5-class-methods)
   - [Best Practices](#best-practices)
   - [Limitations](#limitations)
@@ -1493,7 +1495,7 @@ delete judges emptiness fresh — and treats a sharded directory as non-empty.
 
 Every portal request is load-aware. A busy portal (`429`/`503`, or two network failures in a row — in a browser an
 overloaded portal's `503` usually arrives as a CORS-masked network error) is **not retried in the same call** and enters
-a **cool-down** (its `Retry-After`, else 2 s doubling to 60 s, reset by a success) during which no request is sent to
+a **cool-down** (its `Retry-After`, else 2 s doubling to 60 s, reset by a success; uploads refused together count once) during which no request is sent to
 it for that operation (a `429` blocks the whole host). Transient failures are retried once after a jittered back-off;
 rejected requests (other 4xx) are not retried. Tune with `S5.create({ portalRetry })`.
 
@@ -1733,6 +1735,9 @@ const result = await s5.fs.uploadBlobWithoutEncryption(blob);
 
 Uploads a blob with XChaCha20-Poly1305 encryption. The blob is split into 256 KiB chunks, each encrypted individually, then uploaded as a single encrypted blob.
 
+Portals take at most 33,554,432 bytes in one upload, which is 33,552,384 bytes before encryption. For anything that may be
+larger, use [`uploadFileEncrypted`](#large-encrypted-files-beta59).
+
 ```typescript
 const blob = new Blob([sensitiveData]);
 const result = await s5.fs.uploadBlobEncrypted(blob);
@@ -1750,7 +1755,7 @@ The returned components can be used to construct the full `0xae` encrypted CID e
 ```typescript
 const encryptedCID = new Uint8Array([
   0xae,                              // CID type: encrypted static
-  0x01,                              // encryption algorithm: XChaCha20-Poly1305
+  0xa6,                              // encryption algorithm: XChaCha20-Poly1305
   18,                                // chunk size exponent: 2^18 = 256 KiB
   0x1f,                              // hash type prefix
   ...result.encryptedBlobHash,       // 32 bytes
@@ -1759,6 +1764,108 @@ const encryptedCID = new Uint8Array([
   ...plaintextCID,                   // plaintext blob reference (built from hash + size)
 ]);
 ```
+
+> **Corrected in beta.59:** this example had `0x01` as the algorithm. The value of every S5 program is `0xa6`.
+> `openFileEncrypted` reads both; other programs may refuse CIDs built with `0x01`. To correct one, change this byte.
+
+### Large encrypted files (beta.59)
+
+`uploadFileEncrypted` stores a file of any size, for example a film of 90 GB. It is encrypted on the device and sent in
+pieces of up to 33 MB, each an ordinary upload; no more than a few pieces are in memory at a time.
+
+```typescript
+const file = fileInput.files[0];
+const film = await s5.fs.uploadFileEncrypted(file, {
+  signal: controller.signal,
+  onProgress: (p) => showProgress(p.uploadedBytes / p.totalBytes, p.state),
+});
+await saveInMyApp(film.cid);         // contains the key: treat it like the film itself
+await s5.fs.forgetUpload(file);      // only now
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `signal` | | Cancels (`S5AbortError`). What is stored stays remembered |
+| `onProgress` | | `state`: `"uploading"`, `"waiting"` (trouble, goes on by itself, `retryInMs`) or `"checking"` (see below) |
+| `parallel` | 3 | Pieces at the same time, 1 to 6. Each needs about 65 MB of memory |
+| `resume` | `true` | `false`: forget an unfinished upload of this file and start again with a new key |
+| `giveUpAfterMs` | 600000 | Trouble in a row, without any piece getting through, after which the call fails. A pause the portal asks for (at most 10 minutes) is always waited out, with one more try after it |
+
+The result has `cid` (the full encrypted CID, base64url), `fileSize`, `pieces`, and the fields of `uploadBlobEncrypted`
+(`hash`, `size`, `encryptionKey`, `encryptedBlobHash`, `padding`). **Those fields describe the stored file the CID names.** For a
+film in pieces that is its list of pieces, so `size` is not the size of the film: use `fileSize`.
+
+**Trouble.** Lost connections, a busy portal and slow lines are waited out; only what failed is sent again. When requests
+take too long, it goes on with one piece at a time, for which a little over 1 Mbit/s is enough. The page has to stay open.
+
+**Going on after a restart.** Call it again with the same file. The user has to choose the file again, browsers do not keep it. The same file is
+recognised by name, size and date; what is stored already is then compared with the file (state `"checking"`, no network,
+about a second per piece), because a film must not be put together from two versions. If the file has changed, the
+upload starts again with a new key. A plain `Blob` has no name and date: its upload cannot go on after a restart.
+
+- **The portal is not asked whether it still has the pieces sent earlier.** If it has lost one, the call succeeds and the film cannot
+  be read. `resume: false` sends everything again.
+- **An upload stays with the portal it began on,** also if that one is out of service and another is configured. `resume: false`
+  starts again, on a portal that works.
+- **In Node nothing is remembered after the process has ended,** unless your app provides an IndexedDB that writes to disk
+  (`fake-indexeddb` keeps everything in memory).
+
+**`forgetUpload(file)`** removes what the device remembers: the film's key, sealed for the signed-in user, and a short record per piece. Until
+then a finished upload can be repeated without sending the film again, in case your app could not save the CID.
+It does not remove anything from the portal, and neither does cancelling.
+
+In Node:
+
+```typescript
+import { openAsBlob } from "node:fs";
+import { stat } from "node:fs/promises";
+const { mtimeMs } = await stat(path);
+const file = new File([await openAsBlob(path)], path, { lastModified: mtimeMs }); // read bit by bit, also beyond 2 GB
+```
+
+#### `s5.fs.openFileEncrypted(cid, options?)`
+
+Reads files stored by `uploadFileEncrypted` or `uploadBlobEncrypted`, as a stream.
+
+```typescript
+const { size, pieces, stream } = await s5.fs.openFileEncrypted(cid, { signal });
+await stream.pipeTo(await fileHandle.createWritable());
+```
+
+A piece is loaded when the reader needs it. Trouble is waited out as for uploads (`giveUpAfterMs`). Reading from a position in the
+middle is not possible yet.
+
+#### Errors
+
+Trouble that does not end is reported with the [portal errors](#portal-load-protection-beta57). `S5EncryptedFileError`
+(`code: 'S5_ENCRYPTED_FILE'`, `retryable: false`, guard `isS5EncryptedFileError`) has a `reason`:
+
+| `reason` | Meaning |
+|---|---|
+| `"file-changed"` | The file changed while it was being uploaded, or cannot be read any more. Let the user choose it again |
+| `"already-uploading"` | This file is being uploaded by another call right now |
+| `"invalid-cid"` | Not the CID of an encrypted file |
+| `"unknown-version"` | Stored by a newer version: update the app |
+| `"damaged"` | Wrong key, changed bytes, or a list of pieces that cannot be right |
+
+Storage errors of the browser (for example `QuotaExceededError`) end an upload that has pieces stored already; call it
+again once there is room. If the storage cannot be read, the call fails before it sends anything, because an unfinished upload may
+be remembered there. Reload the page and call it again; `resume: false` does without the storage.
+
+#### What is stored
+
+A file whose encrypted form fits into one upload is stored as one encrypted file, as `uploadBlobEncrypted` does. A larger one
+is encrypted as one, cut after every 127 chunks (33,294,320 bytes), and the chunk number that serves as nonce **runs on** through
+all pieces. The CID then names a small encrypted file with a key of its own. Decrypted, it is the text `S5.pro/pieces1`, a
+newline, and JSON:
+
+```json
+{"size":0,"encryptedSize":0,"padding":0,"key":"<64 hex digits>","pieces":[{"hash":"<64 hex digits, BLAKE3>","size":0}]}
+```
+
+To read it: load the pieces in this order, check size and hash, join them, decrypt with `key`, and keep the first `size` bytes. Ignore
+fields you do not know; refuse other versions. **Programs that do not know this form, every earlier release of S5.js included, get the
+list instead of the film.** Update what reads the films before you store large ones.
 
 ## Integration with FS5 Class Methods
 
@@ -1795,7 +1902,7 @@ await s5.fs.put("home/newfolder/data.json", { created: Date.now() });
 - Cannot delete non-empty directories
 - Cannot store data directly at the root path
 - Cursor pagination is forward-only (no backwards navigation)
-- Maximum file size depends on S5 network limits
+- Files over 32 MiB cannot be stored with `put()`; use [`uploadFileEncrypted`](#large-encrypted-files-beta59)
 - Path segments cannot contain forward slashes
 - Root directories ("home", "archive") are immutable
 

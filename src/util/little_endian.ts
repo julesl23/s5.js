@@ -1,8 +1,10 @@
 export function encodeLittleEndian(value: number, length: number): Uint8Array {
     const buffer = new Uint8Array(length);
     for (let i = 0; i < length; i++) {
-        buffer[i] = value & 0xFF;
-        value = value >> 8;
+        // Not `& 0xff` and `>> 8`: those work with 32 bits and are wrong from 2^31 on.
+        const byte = ((value % 256) + 256) % 256;
+        buffer[i] = byte;
+        value = (value - byte) / 256;
     }
     return buffer;
 }

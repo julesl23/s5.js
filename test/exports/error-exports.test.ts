@@ -15,6 +15,7 @@ const ERRORS = [
   "S5AbortError",
   "S5DirectoryLoadError",
   "S5RegistryUnavailableError",
+  "S5EncryptedFileError",
 ];
 
 const ENTRY_POINTS: Array<[string, Record<string, unknown>]> = [
@@ -32,6 +33,18 @@ describe("public error exports", () => {
       expect(missing).toEqual([]);
     });
   }
+
+  test("large files: the calls exist on fs, their types from every entry point, and the inner parts stay inside", async () => {
+    for (const [, entry] of ENTRY_POINTS) {
+      const { prototype } = entry.FS5 as { prototype: Record<string, unknown> };
+      for (const m of ["uploadFileEncrypted", "openFileEncrypted", "forgetUpload"]) expect(typeof prototype[m]).toBe("function");
+      for (const inner of ["sendAll", "encryptChunks", "UploadProgress"]) expect(entry[inner]).toBeUndefined();
+    }
+    const typesFromEveryEntryPoint: [
+      full.UploadFileOptions, core.UploadFileProgress, advanced.UploadedFile, full.EncryptedFile, core.OpenFileOptions, advanced.S5EncryptedFileReason
+    ] | undefined = undefined;
+    expect(typesFromEveryEntryPoint).toBeUndefined();
+  });
 
   test("an abort is recognised by the exported class and guard from every entry point", async () => {
     const controller = new AbortController();

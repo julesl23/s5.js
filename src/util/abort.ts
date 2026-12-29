@@ -47,6 +47,8 @@ export async function awaitWithSignal<T>(promise: Promise<T>, signal: AbortSigna
 
 /** A delay that ends early (rejecting with `S5AbortError`) when `signal` fires. */
 export function abortableSleep(ms: number, signal: AbortSignal | undefined, kind: AbortKind): Promise<void> {
-  const sleep = new Promise<void>((resolve) => setTimeout(resolve, ms));
-  return signal ? awaitWithSignal(sleep, signal, kind) : sleep;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const sleep = new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); });
+  // Without the clean-up a cancelled wait of minutes would keep a Node process alive.
+  return signal ? awaitWithSignal(sleep, signal, kind).finally(() => clearTimeout(timer)) : sleep;
 }
