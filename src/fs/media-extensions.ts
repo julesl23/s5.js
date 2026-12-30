@@ -14,6 +14,12 @@ import { ThumbnailGenerator } from '../media/thumbnail/generator.js';
 import { isS5DirectoryLoadError } from './errors.js';
 
 /**
+ * The types a stored thumbnail is handed out in: what `ThumbnailGenerator` makes (jpeg, png, webp)
+ * and the other picture formats an app may have stored there itself. Not SVG: it can carry script.
+ */
+const THUMBNAIL_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif', 'image/bmp']);
+
+/**
  * Media extensions for FS5
  * These methods integrate media processing with the file system
  */
@@ -113,10 +119,15 @@ export class FS5MediaExtensions {
     }
 
     if (thumbnailData) {
-      // Found existing thumbnail
+      // Found something at the thumbnail's path. Only what this library stores there is handed out:
+      // raw bytes of one of the three image types a thumbnail is made in. Anything else (a page of
+      // HTML with its own type, a text that decodes to a number or an object) is ignored, and the
+      // thumbnail is made again from the image below.
       const metadata = await this.fs5.getMetadata(thumbnailPath);
-      const mimeType = metadata?.mediaType || 'image/jpeg';
-      return new Blob([new Uint8Array(thumbnailData as Uint8Array)], { type: mimeType });
+      const mimeType = metadata?.mediaType;
+      if (thumbnailData instanceof Uint8Array && typeof mimeType === 'string' && THUMBNAIL_TYPES.has(mimeType)) {
+        return new Blob([new Uint8Array(thumbnailData)], { type: mimeType });
+      }
     }
 
     // No thumbnail exists, generate on-demand

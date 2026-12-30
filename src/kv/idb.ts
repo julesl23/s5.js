@@ -28,6 +28,9 @@ export class IDBStore implements KeyValueStore {
     async delete(key: Uint8Array): Promise<void> {
         await this.db.delete("kv", Array.from(key));
     }
+    async clear(): Promise<void> {
+        await this.db.clear("kv");
+    }
 
     /**
      * One `readwrite` transaction: get, compare, put. IndexedDB serialises readwrite

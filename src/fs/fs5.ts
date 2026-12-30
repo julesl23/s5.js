@@ -297,12 +297,21 @@ export function normalizePath(path: string): string {
   return path;
 }
 
+/**
+ * Set a property that the object itself holds. Assigning to `__proto__` would instead replace the
+ * object's prototype with what a stored file says.
+ */
+function setOwn(obj: any, key: any, value: any): void {
+  if (key === "__proto__") Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
+  else obj[key] = value;
+}
+
 // Helper function to convert Map to plain object recursively
 function mapToObject(value: any): any {
   if (value instanceof Map) {
     const obj: any = {};
     for (const [k, v] of value) {
-      obj[k] = mapToObject(v);
+      setOwn(obj, k, mapToObject(v));
     }
     return obj;
   } else if (Array.isArray(value)) {
@@ -314,8 +323,8 @@ function mapToObject(value: any): any {
   ) {
     const obj: any = {};
     for (const k in value) {
-      if (value.hasOwnProperty(k)) {
-        obj[k] = mapToObject(value[k]);
+      if (Object.prototype.hasOwnProperty.call(value, k)) {
+        setOwn(obj, k, mapToObject(value[k]));
       }
     }
     return obj;
@@ -1102,7 +1111,7 @@ export class FS5 {
     let dirReference: DirRef | undefined;
 
     const preprocessedPath = await this._preprocessLocalPath(path);
-    dbg('DIRECTORY', 'createDirectory', 'Preprocessed path', { preprocessedPath });
+    dbg('DIRECTORY', 'createDirectory', 'Preprocessed path', { path: this._pathLabelFromUri(preprocessedPath) });
 
     const res = await this.runTransactionOnDirectory(
       preprocessedPath,
@@ -1168,11 +1177,11 @@ export class FS5 {
   ): Promise<DirectoryTransactionResult> {
     const release = await this.directoryLocks.acquire(uri);
     try {
-    dbg('DIRECTORY', 'runTransactionOnDirectory', 'ENTER', { uri: uri.slice(0, 80) });
+    dbg('DIRECTORY', 'runTransactionOnDirectory', 'ENTER', { path: this._pathLabelFromUri(uri) });
 
     const maxRetries = 5;
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      dbg('DIRECTORY', 'runTransactionOnDirectory', `Attempt ${attempt}/${maxRetries}`, { uri: uri.slice(0, 50) });
+      dbg('DIRECTORY', 'runTransactionOnDirectory', `Attempt ${attempt}/${maxRetries}`, { path: this._pathLabelFromUri(uri) });
 
       // Resolve the key set FRESH, on every attempt: whether each ancestor still links the
       // next is exactly what another tab may have just changed. A key set resolved through
@@ -1194,8 +1203,9 @@ export class FS5 {
         throw resolutionError;
       }
       if (ks.writeKey == null) {
-        dbgError('DIRECTORY', 'runTransactionOnDirectory', 'Missing write access', { uri });
-        throw new Error(`Missing write access for ${uri}`);
+        // The address holds the keys of the root: name the path, never the address.
+        dbgError('DIRECTORY', 'runTransactionOnDirectory', 'Missing write access', { path: this._pathLabelFromUri(uri) });
+        throw new Error(`Missing write access for "${this._pathLabelFromUri(uri)}"`);
       }
       dbg('DIRECTORY', 'runTransactionOnDirectory', 'Got keyset', {
         hasWriteKey: !!ks.writeKey,
@@ -1711,11 +1721,10 @@ export class FS5 {
     parentWriteKey: Uint8Array,
     opts?: { linkIfPresent?: boolean; path?: string }
   ): Promise<DirRef> {
-    dbg('DIRECTORY', '_createDirectory', 'ENTER', { name, parentWriteKey });
+    dbg('DIRECTORY', '_createDirectory', 'ENTER', { name });
 
     // Derive write key deterministically from parent
     const newWriteKey = await this._deriveWriteKeyForChildDirectory(parentWriteKey, name);
-    dbg('DIRECTORY', '_createDirectory', 'Derived write key', { newWriteKey });
 
     const ks = await this._deriveKeySetFromWriteKey(newWriteKey);
     dbg('DIRECTORY', '_createDirectory', 'Derived keyset', { publicKey: ks.publicKey });
@@ -1902,12 +1911,14 @@ export class FS5 {
 
     // TODO Custom
     if (parentDirectory === undefined) {
-      throw pathNotFound(`Parent Directory of "${uri}" does not exist`);
+      // The path, never the address: the address of a folder holds the root's write key and its
+      // encryption key, and this text ends up in consoles and error trackers.
+      throw pathNotFound(`Parent Directory of "${this._pathLabelFromUri(uri)}" does not exist`);
     }
 
     const dir = await this._getDirectoryFromDirectory(parentDirectory.directory, lastPathSegment);
     if (dir == undefined) {
-      throw pathNotFound(`Directory "${uri}" does not exist`);
+      throw pathNotFound(`Directory "${this._pathLabelFromUri(uri)}" does not exist`);
     }
     let writeKey: Uint8Array | undefined;
     // Derive write key from parent's write key if available (mutable links only)

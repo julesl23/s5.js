@@ -6,6 +6,9 @@ export interface KeyValueStore {
     /** Remove a record; an absent one is no error. Optional, so caller-supplied stores keep compiling. */
     delete?(key: Uint8Array): Promise<void>;
 
+    /** Remove everything this store holds (used by `S5.signOut()`). */
+    clear?(): Promise<void>;
+
     /**
      * Atomic compare-and-put: read the current value, ask `isNewer(existing)`, and write
      * `value` only if it returns true — as ONE step no other writer can interleave with.

@@ -161,6 +161,28 @@ for await (const item of s5.fs.list("home/documents")) {
 }
 ```
 
+### Options for the network
+
+| Option of `S5.create()` | Meaning |
+|---|---|
+| `initialPeers` | The peers to connect to. **Name your own:** the three built-in ones belong to others, and none of them answered when last tried (2026-12-29) |
+| `allowPrivateDownloadAddresses` | Peers say where a file can be downloaded. Addresses inside the machine or its own network (`localhost`, `10.…`, `192.168.…`, `169.254.…` and the like) are refused unless this is `true`. Needed only if your own S5 node hands out such addresses, for example in development. A name that DNS points inward is not caught. In Node a redirect is judged like the address itself |
+
+### Signing out
+
+```typescript
+await s5.signOut();
+```
+
+Removes the user's keys and the portals' login tokens from this device and closes the instance. The next `S5.create()` finds nobody signed in, and the
+seed phrase is needed again. Nothing on the network or at a portal is deleted. **Other tabs that are open stay signed in** until they are closed or reloaded.
+Until `signOut()` is called, the keys and tokens are in the browser's storage, unencrypted: every script on your page can read them.
+
+Also removed is what the device remembered of the network (which folders the user opened), the progress of unfinished uploads and accounts not
+saved yet. A save that has not reached the network is lost, so call it when your app's saves are done. The instance is finished afterwards: make
+a new one to sign in again. A `KeyValueStore` of your own needs `clear` or `delete`; with neither, the call
+rejects and the keys are still on the device.
+
 ## Connection API
 
 The Connection API provides methods for monitoring and managing WebSocket connections to the S5 peer-to-peer network. This is particularly useful for mobile applications where connections can be interrupted by background tabs, network switching, or device sleep.
@@ -1570,8 +1592,9 @@ FS5 `get` / `put` / `list`.
 
 ### Typed certain absence
 
-`Directory "…" does not exist` and `Path not found: …` keep their exact text and carry `code: 'S5_PATH_NOT_FOUND'`;
-use `isS5PathNotFoundError(e)` instead of parsing the message.
+`Directory "…" does not exist` and `Path not found: …` keep their wording and carry `code: 'S5_PATH_NOT_FOUND'`;
+use `isS5PathNotFoundError(e)` instead of parsing the message. Between the quotation marks is the folder's path. Up to beta.61 it was the folder's address,
+**which contains the keys of the user's root folder:** treat logs and error reports of those releases as secret.
 
 ### repairDirectory(path)
 
@@ -2801,7 +2824,8 @@ const result = await s5.fs.putImage('home/photos/raw.jpg', imageFile, {
 ### getThumbnail()
 
 Retrieve or generate a thumbnail for an image. The thumbnail of an encrypted image is stored encrypted (beta.58). One
-that is stored already is returned as it is, also a readable one from an earlier release.
+that is stored already is returned as it is, also a readable one from an earlier release, if it is stored as `image/jpeg`, `image/png`,
+`image/webp`, `image/gif`, `image/avif` or `image/bmp`. Anything else found in its place is ignored, and the thumbnail is made again (beta.62).
 
 ```typescript
 async getThumbnail(

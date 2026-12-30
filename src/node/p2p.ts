@@ -7,6 +7,9 @@ import { deserializeRegistryEntry } from '../registry/entry.js';
 import { mkeyEd25519, RECORD_TYPE_REGISTRY_ENTRY, RECORD_TYPE_STORAGE_LOCATION } from '../constants.js';
 import { S5RegistryService } from './registry.js';
 import * as msgpackr from 'msgpackr';
+import { isPlainMsgpack } from '../util/msgpack-check.js';
+import { isPrivateAddress } from '../util/private-address.js';
+import { debug } from '../util/debug.js';
 
 /**
  * Connection status for the S5 network.
@@ -319,6 +322,11 @@ export class P2P {
     }
 
     blobLocations: Map<string, StorageLocation[]> = new Map();
+    /**
+     * May a peer name an address inside this machine or its own network as the place to fetch a blob
+     * from? Off unless the app switches it on (`S5.create({ allowPrivateDownloadAddresses: true })`).
+     */
+    allowPrivateLocations = false;
 
     sendHashRequest(hash: Uint8Array, types: number[]) {
         const hashQueryPayload = msgpackr.pack([
@@ -333,9 +341,26 @@ export class P2P {
         hash: Uint8Array,
         location: StorageLocation,
     ): void {
-        const array: StorageLocation[] = this.blobLocations.get(base64UrlNoPaddingEncode(hash)) ?? [];
+        // Any peer can send such a record, signed with any key, for any blob. So: only web addresses
+        // (the address is fetched later, and `fetch` reads more than the web), each one once, and a
+        // limit on how much is remembered.
+        const url = location.parts[0];
+        if (!isWebAddress(url)) return;
+        // Not the machine itself and not its own network, unless the app has said so.
+        if (!this.allowPrivateLocations && isPrivateAddress(url)) return;
+        const key = base64UrlNoPaddingEncode(hash);
+        const array: StorageLocation[] = this.blobLocations.get(key) ?? [];
+        const known = array.findIndex((l) => l.type === location.type && l.parts[0] === url);
+        // Told about last, forgotten last: also a record that is told again.
+        if (known >= 0) array.splice(known, 1);
         array.push(location);
-        this.blobLocations.set(base64UrlNoPaddingEncode(hash), array);
+        if (array.length > LOCATIONS_PER_BLOB) array.shift();
+        // Told about last, forgotten last.
+        this.blobLocations.delete(key);
+        this.blobLocations.set(key, array);
+        if (this.blobLocations.size > BLOBS_WITH_LOCATIONS) {
+            for (const oldest of this.blobLocations.keys()) { this.blobLocations.delete(oldest); break; }
+        }
     }
 
     /**
@@ -437,6 +462,38 @@ interface StorageLocation {
     nodePubKey: Uint8Array, type: number; parts: string[]; expiry: number;
 }
 
+/** A blob keeps at most this many records of where it can be fetched: the newest. */
+const LOCATIONS_PER_BLOB = 32;
+/** Records are remembered for at most this many blobs: those told about last. */
+const BLOBS_WITH_LOCATIONS = 10000;
+
+function isWebAddress(url: unknown): url is string {
+    if (typeof url !== 'string') return false;
+    try {
+        const { protocol } = new URL(url);
+        return protocol === 'https:' || protocol === 'http:';
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Decode what a peer sent. The bytes are checked first: the decoder's native part ends the process
+ * on a text whose stated length lies outside the message (see `isPlainMsgpack`).
+ */
+/** One byte and then `rest`. (Spreading a message of some MiB into a list of numbers costs 30 times its size.) */
+function prefixed(first: number, rest: Uint8Array): Uint8Array {
+    const out = new Uint8Array(rest.length + 1);
+    out[0] = first;
+    out.set(rest, 1);
+    return out;
+}
+
+function unpackFromPeer(bytes: Uint8Array): any {
+    if (!isPlainMsgpack(bytes)) throw new Error('Message from a peer is not well-formed MessagePack');
+    return msgpackr.unpack(bytes);
+}
+
 const protocolMethodHandshakeOpen = 1;
 const protocolMethodHandshakeDone = 2;
 const protocolMethodHashQuery = 4;
@@ -468,10 +525,24 @@ class WebSocketPeer {
         this.p2p = p2p;
         this.displayName = socket.url;
         this.openTimer = later(() => { if (!this.isConnected) this.p2p.lost(this); }, p2p.timing.openMs);
-        socket.onmessage = async (event) => {
-            const buffer: ArrayBuffer = event.data;
+        socket.onmessage = (event) => {
             this.lastHeard = Date.now();
-            this.onmessage(new Uint8Array(buffer));
+            // What a peer sends must never end the program. A message that cannot be read, or whose
+            // signature is wrong, is dropped; left unhandled, the rejection ends a Node process.
+            // Text frames first: they arrive as strings whatever `binaryType` says, and
+            // `new Uint8Array("9999…")` throws here, outside of everything that catches.
+            const data: unknown = event.data;
+            let bytes: Uint8Array;
+            try {
+                if (typeof data === 'string') throw new Error('a text frame');
+                bytes = new Uint8Array(data as ArrayBuffer);
+            } catch (e) {
+                debug.node('message from %s dropped: %s', this.displayName, (e as Error)?.message ?? e);
+                return;
+            }
+            this.onmessage(bytes).catch((e) => {
+                debug.node('message from %s dropped: %s', this.displayName, (e as Error)?.message ?? e);
+            });
         };
         socket.onopen = () => {
             void this.greet();
@@ -537,16 +608,14 @@ class WebSocketPeer {
 
     async onmessage(data: Uint8Array) {
         if (data[0] === protocolMethodHandshakeOpen) {
-            const msg = msgpackr.unpack(new Uint8Array(
-                [0x91, ...data.subarray(1)]
-            ));
+            const msg = unpackFromPeer(prefixed(0x91, data.subarray(1)));
             const challengeResponse = msgpackr.pack([
                 protocolMethodHandshakeDone,
                 msg[0],
                 3,
                 0
             ]).subarray(1);
-            this.sendSigned(challengeResponse);
+            await this.sendSigned(challengeResponse);
         } else if (data[0] === RECORD_TYPE_STORAGE_LOCATION) {
             const hash = data.subarray(1, 34);
             const type = data[34];
@@ -582,9 +651,7 @@ class WebSocketPeer {
                 await this.p2p.registry.put(entry);
             } catch (_) { }
         } else if (data[0] === protocolMethodSignedMessage) {
-            const msg = msgpackr.unpack(new Uint8Array(
-                [0x94, ...data]
-            ));
+            const msg = unpackFromPeer(prefixed(0x94, data));
             const nodePublicKey: Uint8Array = msg[1];
             const signature: Uint8Array = msg[2];
             const message: Uint8Array = msg[3];
@@ -596,9 +663,7 @@ class WebSocketPeer {
             const method = message[0];
 
             if (method === protocolMethodHandshakeDone) {
-                const challengeResponse = msgpackr.unpack(new Uint8Array(
-                    [0x93, ...message.subarray(0, 68)]
-                ));
+                const challengeResponse = unpackFromPeer(prefixed(0x93, message.subarray(0, 68)));
                 if (this.ended) return;
                 const id = bytesToHex(challengeResponse[1].slice(0, 31));
                 const settle = this.greetings.get(id);

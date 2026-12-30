@@ -11,6 +11,7 @@ import { abortable } from "../util/abortable.js";
 import { abortableSleep, linkAbort, throwIfAborted } from "../util/abort.js";
 import { P2P } from "./p2p.js";
 import { S5RegistryService } from "./registry.js";
+import { isPrivateAddress } from '../util/private-address.js';
 
 type OpenKeyValueStoreFunction = (name: string) => Promise<KeyValueStore>;
 
@@ -29,6 +30,9 @@ export interface NodeDownloadOptions {
     signal?: AbortSignal;
 }
 
+const REDIRECTS = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 5;
+
 export class S5Node implements S5APIInterface {
     readonly crypto: CryptoImplementation;
     p2p!: P2P;
@@ -37,6 +41,39 @@ export class S5Node implements S5APIInterface {
 
     constructor(crypto: CryptoImplementation) {
         this.crypto = crypto;
+    }
+
+    /**
+     * Fetch from an address a peer named. The address itself was judged when the record came in
+     * (`P2P.addStorageLocation`); here every redirect on the way is judged like it, so that a
+     * public address cannot send the request on to the machine itself or its own network.
+     *
+     * Redirects are followed by hand for that. A browser does not show where a redirect leads
+     * (`opaqueredirect`); there it is left to the browser, which has its own rules for requests
+     * from a page into a private network.
+     */
+    private async fetchLocation(url: string, signal: AbortSignal): Promise<Response> {
+        if (this.p2p?.allowPrivateLocations) return fetch(url, { signal });
+        let at = url;
+        for (let step = 0; step <= MAX_REDIRECTS; step++) {
+            const res = await fetch(at, { signal, redirect: 'manual' });
+            if ((res as any).type === 'opaqueredirect') return fetch(url, { signal, redirect: 'follow' });
+            const to = REDIRECTS.has(res.status) ? res.headers?.get('location') : null;
+            if (!to) return res;
+            void res.body?.cancel().catch(() => {});
+            const next = new URL(to, at);
+            if ((next.protocol !== 'http:' && next.protocol !== 'https:') || isPrivateAddress(next.href)) {
+                throw new Error('redirect to an address inside the machine or its network refused');
+            }
+            at = next.href;
+        }
+        throw new Error('too many redirects');
+    }
+
+    /** Forget what this device stored about the network: the registry entries and blobs kept here. */
+    async forgetDevice(): Promise<void> {
+        await this.registry?.forgetDevice();
+        await this.blobDB?.clear?.();
     }
 
     async init(openKeyValueStore: OpenKeyValueStoreFunction): Promise<void> {
@@ -53,8 +90,7 @@ export class S5Node implements S5APIInterface {
      * Block until the node is connected to the S5 network.
      *
      * Bounded: this used to spin forever, so a consumer whose network never came up hung
-     * at `S5.create()` with no error to act on (`src/server.ts` already worked around it
-     * with its own `Promise.race`). The message distinguishes "never initialised" from
+     * at `S5.create()` with no error to act on. The message distinguishes "never initialised" from
      * "initialised but no peers" so a bridge log says which one happened.
      */
     async ensureInitialized(timeoutMs: number = 30000): Promise<void> {
@@ -177,7 +213,7 @@ export class S5Node implements S5APIInterface {
                         // Bounding both is the whole point; nothing below may depend on
                         // someone else's cooperation.
                         const res = await abortable(
-                            fetch(url, { signal: controller.signal }),
+                            this.fetchLocation(url, controller.signal),
                             controller.signal
                         );
                         clearTimeout(headersTimer);

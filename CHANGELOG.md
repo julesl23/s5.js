@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Post-grant releases are summarised below. For exhaustive per-version notes (including production-hardening fixes across beta.2–beta.44), see [`docs/POST_GRANT_UPDATE.md`](docs/POST_GRANT_UPDATE.md).
 
+## [0.9.0-beta.62] - 2026-12-30
+
+Fixes from a security review of the whole library. Nothing changes in what is stored.
+
+### Security
+
+- **A peer can no longer end a Node program with one message.** In every earlier release a malformed message from a connected peer ended the
+  process: as an error that nothing caught, or, with msgpackr's C++ part installed (`msgpackr-extract` 3.0.3), as a crash. Messages from peers
+  are now checked before they are decoded, and one that cannot be handled is dropped. Browsers were not ended by it; they logged an error.
+  Until you update, use only peers you trust; against the crash alone, `MSGPACKR_NATIVE_ACCELERATION_DISABLED=true` helps.
+- **Error messages no longer contain keys.** `Directory "…" does not exist`, `Parent Directory of "…" does not exist` and
+  `Missing write access for …` held the folder's address, with the keys of the user's root folder in it, and a plain `get`, `list` or
+  `getMetadata` of a path in a missing folder was enough to produce one. They now hold the path, in quotation marks; the words and
+  `code: 'S5_PATH_NOT_FOUND'` are the same. **If such messages went into logs or an error tracker, treat those as secret:** S5.js cannot give
+  an account new keys.
+- Debug output (`DEBUG=s5js:*`) no longer prints write keys or addresses.
+- **Two built-in peers are removed:** `s5.vup.dev` and `s5.garden`. Their domains have expired, and whoever registers one would be a
+  peer of every app without its own `initialPeers`. Three built-in peers are left; none of them answered on 2026-12-29, so name your own.
+- **A peer can no longer send the library to addresses inside your machine or your network.** Peers say where a blob can be fetched, and the
+  library fetched from any address it was given. What came back was checked against the blob's hash, but the request was made. Refused now:
+  `localhost` and every other name without a dot, `*.local`, `*.internal`, `*.lan` and similar endings, `127.…`, `10.…`, `172.16.…` to `172.31.…`, `192.168.…`, `169.254.…`, `100.64.…` to `100.127.…` and the
+  IPv6 addresses of the same kinds. **If your own node hands out such addresses, set `allowPrivateDownloadAddresses: true`.** The address is
+  judged as it is written; a public name that points inward is not caught. In Node a redirect is judged like the address itself; a browser
+  follows redirects by its own rules. Also: only `http:` and `https:` addresses are kept, each once, at most 32 per blob and for 10,000 blobs.
+- **`getThumbnail` hands out only images.** A stored thumbnail is used if it is bytes stored as `image/jpeg`, `image/png`, `image/webp`,
+  `image/gif`, `image/avif` or `image/bmp`; anything else at the thumbnail's place is ignored, and the thumbnail is made again. Before, whatever was stored there came back with the type
+  stored with it (a page of HTML, for example), and a number stored there made the library reserve that much memory.
+- **A stored object with the key `__proto__`** can no longer change the prototype of what `fs.get` returns; the key comes back as an ordinary
+  property.
+
+### Added
+
+- **`await s5.signOut()`** removes the user's keys, the portals' login tokens and what the device remembered of the user's folders, and closes
+  the instance. Until now nothing
+  removed them: on a shared computer the next person was the previous user. Other open tabs stay signed in until they are closed or
+  reloaded. See [Signing out](docs/API.md#signing-out).
+- `S5.create({ allowPrivateDownloadAddresses })`, see above.
+- `KeyValueStore.clear?()`, optional. A store of your own needs `clear` or `delete` for `signOut()` to remove anything.
+
+### Removed
+
+- **The small HTTP server** (`dist/src/server.js`, `npm start`, `docs/SERVER_API.md`) of the first integration tests. It had no authentication,
+  listened on every network interface and stored uploads under the identity of whoever ran it. If you run one from an earlier release, do not
+  let it be reached from outside.
+- **`axios`, `cors`, `express` and `node-fetch` are no longer installed with the package.** Nothing in the library used them (`express` only the
+  server). An app that imports one of them without declaring it itself must now declare it.
+
 ## [0.9.0-beta.61] - 2026-12-29
 
 Connections that die without a word, for example after a laptop has slept or changed networks. Every earlier release takes

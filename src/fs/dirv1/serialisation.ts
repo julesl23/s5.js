@@ -320,7 +320,12 @@ export class DirV1Serialiser {
     if (!(value instanceof Map)) return value;
     if (![...value.keys()].every((k) => typeof k === "string")) return value;
     const out: Record<string, any> = {};
-    for (const [k, v] of value) out[k] = this.stringKeyedMapsToObjects(v);
+    for (const [k, v] of value) {
+      const own = this.stringKeyedMapsToObjects(v);
+      // Assigning to `__proto__` would replace the prototype with what was stored.
+      if (k === "__proto__") Object.defineProperty(out, k, { value: own, enumerable: true, writable: true, configurable: true });
+      else out[k] = own;
+    }
     return out;
   }
 

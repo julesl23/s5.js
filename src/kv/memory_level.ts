@@ -26,6 +26,9 @@ export class MemoryLevelStore implements KeyValueStore {
     async delete(key: Uint8Array): Promise<void> {
         await this.db.del(key);
     }
+    async clear(): Promise<void> {
+        await this.db.clear();
+    }
 
     // memory-level's get/put are asynchronous, so a get→put pair interleaves with a concurrent
     // one in the same process: both read the old value, both pass, both write. Chain every

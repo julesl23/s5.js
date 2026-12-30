@@ -40,6 +40,12 @@ export class S5RegistryService {
     // This bypasses any IDB timing issues or P2P race conditions
     private recentWrites: Map<string, CachedEntry> = new Map();
 
+    /** Forget every entry stored on this device, and what is remembered of recent saves (`S5.signOut()`). */
+    async forgetDevice(): Promise<void> {
+        this.recentWrites.clear();
+        await this.db.clear?.();
+    }
+
     constructor(p2p: P2P, registryDB: KeyValueStore) {
         this.p2p = p2p;
         this.db = registryDB;

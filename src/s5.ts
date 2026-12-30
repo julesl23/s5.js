@@ -15,6 +15,21 @@ import type { PortalRetryOptions } from './identity/portal-policy.js';
 import type { StorageServicesOptions, StorageServicesStatus, BlobMissCacheOptions } from './identity/api.js';
 import { awaitWithSignal, throwIfAborted } from './util/abort.js';
 
+/**
+ * The peers an app is connected to when it names none.
+ *
+ * Only names whose domain is registered. `s5.vup.dev` and `s5.garden` were removed on 2026-12-30:
+ * both domains had expired and were about to be released, and whoever registers one would have been
+ * a peer of every app that relies on this list. Before adding a name, check that its owner keeps it.
+ */
+export const DEFAULT_INITIAL_PEERS: readonly string[] = [
+  'wss://z2Das8aEF7oNoxkcrfvzerZ1iBPWfm6D7gy3hVE4ALGSpVB@node.sfive.net/s5/p2p',
+  'wss://z2DezEfGjmwumVTtEM4G5pSo9mGwrach56nhEH6m1KRXMnL@node.fi.sfive.network/s5/p2p',
+  'wss://z2DWuPbL5pweybXnEB618pMnV58ECj2VPDNfVGm3tFqBvjF@s5.ninja/s5/p2p',
+];
+
+const closedError = () => Object.assign(new Error('This S5 instance is closed'), { code: 'S5_CLOSED' });
+
 export class S5 {
   private readonly node: S5Node;
   public apiWithIdentity: S5APIWithIdentity | undefined;
@@ -37,6 +52,7 @@ export class S5 {
   private readonly _ssListeners = new Set<(status: StorageServicesStatus) => void>();
   private _lastForwardedState: StorageServicesStatus['state'] | undefined;
   private _closed = false;
+  private _signedOut = false;
 
   get crypto(): CryptoImplementation {
     return this.node.crypto;
@@ -84,7 +100,7 @@ export class S5 {
     httpClient?: { fetch: any; FormData: any };
   }) {
     this.node = node;
-    this.authStore = authStore;
+    this.authStore = this.guarded(authStore);
     this.identity = identity;
     this._dirCacheTtlMs = directoryCacheTtlMs;
     this._portalRetry = portalRetry;
@@ -92,6 +108,26 @@ export class S5 {
     this._portalHints = portalHints;
     this._blobMissCache = blobMissCache;
     this._httpClient = httpClient;
+  }
+
+  /**
+   * The device's storage as this instance hands it out. After `signOut()` it takes no more writes:
+   * a sign-in, a registration or a background login that was under way must not put keys or tokens
+   * back after they were removed.
+   */
+  private guarded(store: KeyValueStore): KeyValueStore {
+    const refuse = () => {
+      if (this._signedOut) throw closedError();
+    };
+    const out: KeyValueStore = {
+      put: async (key, value) => (refuse(), store.put(key, value)),
+      get: (key) => store.get(key),
+      contains: (key) => store.contains(key),
+    };
+    if (store.delete) out.delete = (key) => store.delete!(key);
+    if (store.putIfNewer) out.putIfNewer = async (key, value, isNewer) => (refuse(), store.putIfNewer!(key, value, isNewer));
+    if (store.clear) out.clear = () => store.clear!();
+    return out;
   }
 
   /** A new identity API wired to this instance's options and status listeners. */
@@ -162,20 +198,45 @@ export class S5 {
     this._ssListeners.clear();
   }
 
+  /**
+   * Sign out on this device: remove the user's keys and the portals' login tokens from the device's
+   * storage and shut this instance down. The next `S5.create()` finds nobody signed in, and the seed
+   * phrase is needed again. Make a new instance to sign in again.
+   *
+   * Also removed: the registry entries this device stored (which folders the user opened, and where
+   * their listings are), unfinished uploads' progress and accounts not saved yet. A save that had
+   * not reached the network is lost, so call this when the app's saves are done.
+   *
+   * Nothing on the network is touched and nothing is deleted at a portal. Other tabs that are open
+   * stay signed in until they are closed or reloaded.
+   *
+   * Rejects if the storage can neither be emptied nor delete entries (a store of your own without
+   * `clear` and `delete`): this instance is signed out then, but the keys are still on the device.
+   */
+  async signOut(): Promise<void> {
+    const mine = [utf8ToBytes('identity_main'), ...(this.apiWithIdentity?.deviceKeys() ?? [])];
+    this._signedOut = true; // from here on nothing is written to the device's storage through this instance
+    this.close();
+    // Nobody is signed in on this instance from here on, whatever the storage does.
+    this.identity = undefined;
+    this.apiWithIdentity = undefined;
+    this._fs = undefined;
+    await this.node.forgetDevice?.();
+    const store = this.authStore;
+    if (store.clear) await store.clear();
+    else if (store.delete) for (const key of mine) await store.delete(key);
+    else throw new Error('This storage cannot remove what it holds: the keys of the user are still on the device.');
+  }
+
   static async create({
-    initialPeers = [
-      'wss://z2Das8aEF7oNoxkcrfvzerZ1iBPWfm6D7gy3hVE4ALGSpVB@node.sfive.net/s5/p2p',
-      'wss://z2DdbxV4xyoqWck5pXXJdVzRnwQC6Gbv6o7xDvyZvzKUfuj@s5.vup.dev/s5/p2p',
-      'wss://z2DWuWNZcdSyZLpXFK2uCU3haaWMXrDAgxzv17sDEMHstZb@s5.garden/s5/p2p',
-      'wss://z2DezEfGjmwumVTtEM4G5pSo9mGwrach56nhEH6m1KRXMnL@node.fi.sfive.network/s5/p2p',
-      'wss://z2DWuPbL5pweybXnEB618pMnV58ECj2VPDNfVGm3tFqBvjF@s5.ninja/s5/p2p',
-    ],
+    initialPeers = [...DEFAULT_INITIAL_PEERS],
     skipIdentityLoad = false,
     directoryCacheTtlMs,
     portalRetry,
     storageServices,
     portalHints,
     blobMissCache,
+    allowPrivateDownloadAddresses = false,
     signal,
     // TODO autoConnectToNewNodes = false,
   }: {
@@ -197,6 +258,13 @@ export class S5 {
     /** How long a failed blob fetch is remembered per hash (defaults: 120 s / 30 s). */
     blobMissCache?: BlobMissCacheOptions;
     /**
+     * Peers tell the library where a blob can be fetched. An address inside this machine or its own
+     * network (`localhost`, `127.0.0.1`, `10.…`, `192.168.…`, `169.254.…` and the like) is refused
+     * unless this is `true`. Switch it on only if your own S5 node hands out such addresses, for
+     * example in development.
+     */
+    allowPrivateDownloadAddresses?: boolean;
+    /**
      * Cancel start-up (e.g. a sign-in superseded by a sign-out). An aborted create leaves nothing
      * running: peer sockets are closed and no background work is started.
      */
@@ -207,6 +275,7 @@ export class S5 {
     const crypto = new JSCryptoImplementation();
     const node = new S5Node(crypto);
     await node.init((name: string) => IDBStore.open(name));
+    node.p2p.allowPrivateLocations = allowPrivateDownloadAddresses === true;
     for (const uri of initialPeers) {
       node.p2p.connectToNode(uri);
     }
@@ -274,7 +343,7 @@ export class S5 {
    * leaves nothing behind for the next start to pick up (beta.57).
    */
   async recoverIdentityFromSeedPhrase(seedPhrase: string, opts?: { signal?: AbortSignal }): Promise<void> {
-    if (this._closed) throw Object.assign(new Error('This S5 instance is closed'), { code: 'S5_CLOSED' });
+    if (this._closed) throw closedError();
     throwIfAborted(opts?.signal, 'read');
     const newIdentity = await S5UserIdentity.fromSeedPhrase(
       seedPhrase,
@@ -286,6 +355,8 @@ export class S5 {
       await apiWithIdentity.initStorageServices({ signal: opts?.signal });
       // Aborted after the read? Still nothing may be left behind.
       throwIfAborted(opts?.signal, 'read');
+      // Closed or signed out meanwhile? Then nobody is signed in on this instance any more.
+      if (this._closed) throw closedError();
     } catch (e) {
       apiWithIdentity.close(); // no reload loop, no identity stored
       throw e;

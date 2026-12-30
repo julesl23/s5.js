@@ -753,6 +753,17 @@ export class S5APIWithIdentity implements S5APIInterface {
         // TODO updateQuota();
     }
 
+    /**
+     * The entries of the device's storage that belong to this identity besides the identity itself:
+     * the login token of every account known here, and the accounts waiting to be saved.
+     */
+    deviceKeys(): Uint8Array[] {
+        return [
+            ...Object.keys(this.accountConfigs).map((id) => this.getAuthTokenKey(id)),
+            utf8ToBytes(this.pendingAccountsKey()),
+        ];
+    }
+
     getAuthTokenKey(id: string): Uint8Array {
         return utf8ToBytes(`identity_main_account_${id}_auth_token`);
     }
