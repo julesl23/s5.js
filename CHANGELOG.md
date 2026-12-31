@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Post-grant releases are summarised below. For exhaustive per-version notes (including production-hardening fixes across beta.2–beta.44), see [`docs/POST_GRANT_UPDATE.md`](docs/POST_GRANT_UPDATE.md).
 
+## [0.9.0-beta.63] - 2026-12-31
+
+A new, optional way to store. For apps that use portals nothing changes: the bundles of the other entry points are the same as in beta.62, byte for byte.
+
+### Added
+
+- **Experimental: `@julesl23/s5js/indexd`, storage on the user's own Sia account** (indexd, by default `https://sia.storage`), without a portal, S5 peers or a server.
+  The same `FS5` with the same calls. Saves are finished when they are on the device, work offline, and are uploaded behind the app; changes from several devices are put together, and
+  if two devices changed the same file, both versions are kept. Uploads run 15 seconds after the last change and when the user leaves the app; the browser asks before the page
+  is closed while something is not uploaded. The Sia SDK runs in a Web Worker, so that uploads do not make the page stand still. See [indexd Backend](docs/API.md#indexd-backend-experimental).
+  Needs `@siafoundation/sia-storage` 0.2.0 (an optional peer dependency). Tried out on sia.storage with Chrome and Node, not with Safari, phones or a full account.
+- New dependency `@scure/bip39` (no dependencies of its own beyond the libraries already used). It is loaded by `/indexd` only.
+  For apps that use portals nothing of this is contained in or loaded by the other entry points.
+
+### Fixed (documentation)
+
+- **The examples were wrong in many places, and nobody had ever compiled them.** README and API.md named packages that do not exist (`@s5-dev/s5js`, `s5/core`); the package is
+  `@julesl23/s5js`. Some showed options and methods the library does not have. All are corrected, and a new test checks every example against the library.
+- **The website said that `{ encrypt: true }` encrypts a file. There is no such option, and it was ignored: such files are stored readable.** The right one is
+  `encryption: { algorithm: "xchacha20-poly1305" }`. TypeScript reports the wrong form; JavaScript does not. If your app used it, save those files again.
+
+### Known problem
+
+- `fs.createFile()` stores an entry without its content, in every release. Use `fs.put()`.
+
 ## [0.9.0-beta.62] - 2026-12-30
 
 Fixes from a security review of the whole library. Nothing changes in what is stored.

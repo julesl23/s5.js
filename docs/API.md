@@ -92,6 +92,7 @@
     - [getPublicDirectoryKey()](#getpublicdirectorykey)
     - [readFromPublicDirectory()](#readfrompublicdirectory)
     - [getPublicDirectoryKeyFrom()](#getpublicdirectorykeyfrom)
+  - [indexd Backend (experimental)](#indexd-backend-experimental)
   - [Performance Considerations](#performance-considerations)
   - [Performance Testing](#performance-testing)
   - [Bundle Size Optimization](#bundle-size-optimization)
@@ -114,7 +115,7 @@ The enhanced path-based API features are currently in development as part of a S
 **For production use:**
 
 ```bash
-npm install @s5-dev/s5js
+npm install @julesl23/s5js
 ```
 
 **To try the enhanced features:**
@@ -127,7 +128,7 @@ npm install @s5-dev/s5js
 ## Quick Start
 
 ```typescript
-import { S5 } from "@s5-dev/s5js";
+import { S5 } from "@julesl23/s5js";
 
 // Create S5 instance and connect to peers
 const s5 = await S5.create({
@@ -1927,14 +1928,6 @@ list instead of the film.** Update what reads the films before you store large o
 The path-based API methods work alongside the existing FS5 class methods. Both use the same underlying DirV1 format:
 
 ```typescript
-// Use existing FS5 methods (now using DirV1 format)
-const fileVersion = await s5.fs.uploadBlobWithoutEncryption(blob);
-await s5.fs.createFile("home", "newfile.txt", fileVersion, "text/plain");
-
-// Access the same file via path API
-const content = await s5.fs.get("home/newfile.txt");
-
-// Mix approaches as needed - all using DirV1 format
 await s5.fs.createDirectory("home", "newfolder");
 await s5.fs.put("home/newfolder/data.json", { created: Date.now() });
 ```
@@ -2092,7 +2085,7 @@ The `DirectoryWalker` class provides efficient recursive directory traversal wit
 #### Constructor
 
 ```typescript
-import { DirectoryWalker } from "@s5-dev/s5js";
+import { DirectoryWalker } from "@julesl23/s5js";
 
 const walker = new DirectoryWalker(s5.fs, '/home/projects');
 ```
@@ -2180,7 +2173,7 @@ The `BatchOperations` class provides high-level operations for copying and delet
 #### Constructor
 
 ```typescript
-import { BatchOperations } from "@s5-dev/s5js";
+import { BatchOperations } from "@julesl23/s5js";
 
 const batch = new BatchOperations(s5.fs);
 ```
@@ -2343,9 +2336,9 @@ The `MediaProcessor` class provides unified image metadata extraction with autom
 #### Basic Usage
 
 ```typescript
-import { MediaProcessor } from "@s5-dev/s5js";
+import { MediaProcessor } from "@julesl23/s5js";
 // Or for code-splitting:
-import { MediaProcessor } from "s5/media";
+import { MediaProcessor } from "@julesl23/s5js/media";
 
 // Initialize the processor (auto-detects best strategy)
 await MediaProcessor.initialize();
@@ -2373,7 +2366,6 @@ console.log(metadata);
 interface InitializeOptions {
   wasmUrl?: string;          // Custom WASM binary URL
   onProgress?: (percent: number) => void;  // Loading progress callback
-  preferredStrategy?: ProcessingStrategy;  // Force specific strategy
 }
 
 // With progress tracking
@@ -2427,7 +2419,7 @@ interface ImageMetadata {
   frameCount?: number;       // Number of animation frames
 
   // EXIF data (if available)
-  exifData?: {
+  exif?: {
     make?: string;           // Camera manufacturer
     model?: string;          // Camera model
     dateTime?: string;       // Creation date
@@ -2465,7 +2457,7 @@ interface DominantColor {
 The `BrowserCompat` class automatically detects browser capabilities and selects the optimal processing strategy:
 
 ```typescript
-import { BrowserCompat } from "@s5-dev/s5js";
+import { BrowserCompat } from "@julesl23/s5js/media";
 
 // Check browser capabilities
 const capabilities = await BrowserCompat.checkCapabilities();
@@ -2510,11 +2502,6 @@ The media processor automatically selects the best strategy based on browser cap
 // Check current strategy
 const strategy = MediaProcessor.getProcessingStrategy();
 console.log(`Using ${strategy} for image processing`);
-
-// Force specific strategy
-await MediaProcessor.initialize({
-  preferredStrategy: 'canvas-main'  // Force Canvas-only
-});
 ```
 
 ### Lazy Loading and Code Splitting
@@ -2523,17 +2510,17 @@ The media processing module supports code-splitting for optimal bundle sizes:
 
 ```typescript
 // Option 1: Direct import (includes in main bundle)
-import { MediaProcessor } from "@s5-dev/s5js";
+import { MediaProcessor } from "@julesl23/s5js";
 
 // Option 2: Separate media bundle (recommended)
-import { MediaProcessor } from "s5/media";
+import { MediaProcessor } from "@julesl23/s5js/media";
 
 // Option 3: Dynamic import (lazy loading)
-const { MediaProcessor } = await import("s5/media");
+const { MediaProcessor } = await import("@julesl23/s5js/media");
 await MediaProcessor.initialize();
 
 // Option 4: Core-only import (no media features)
-import { S5, FS5 } from "s5/core";  // Lighter bundle without media
+import { S5, FS5 } from "@julesl23/s5js/core";  // Lighter bundle without media
 ```
 
 ### Media Processing Examples
@@ -2560,8 +2547,8 @@ async function analyzeImage(imagePath: string) {
     });
   }
 
-  if (metadata.exifData) {
-    console.log('EXIF Data:', metadata.exifData);
+  if (metadata.exif) {
+    console.log('EXIF Data:', metadata.exif);
   }
 
   if (metadata.exposureWarning !== 'normal') {
@@ -2854,7 +2841,7 @@ interface GetThumbnailOptions {
 // Get pre-generated thumbnail
 const thumbnail = await s5.fs.getThumbnail('home/photos/vacation.jpg');
 const url = URL.createObjectURL(thumbnail);
-document.getElementById('img').src = url;
+document.querySelector('img').src = url;
 
 // Generate on-demand with custom size
 const thumbnail = await s5.fs.getThumbnail('home/photos/large.jpg', {
@@ -3125,6 +3112,236 @@ if (subPk) {
 }
 ```
 
+## indexd Backend (experimental)
+
+> **Experimental.** Measured and tried out on sia.storage with Chrome and Node on 2026-12-30, by one account with two devices. Not tried: Safari,
+> phones, a full account. The names below may still change.
+
+The usual S5.js stores data through a portal and the S5 network. With `@julesl23/s5js/indexd` a user stores it in
+**their own Sia storage account** instead (an [indexd](https://sia.storage) indexer, by default `https://sia.storage`).
+There is no portal, no S5 peer and no server of yours. The file system is the same `FS5` with the same paths and calls.
+
+The two do not share data: a folder saved through a portal is not visible here, and the other way round.
+
+### What you need
+
+```bash
+npm install @julesl23/s5js@indexd @siafoundation/sia-storage@0.2.0
+```
+
+- **The Sia SDK in exactly this version.** It is an optional peer dependency: S5.js without `/indexd` neither needs nor loads it.
+- **Browser:** WebTransport (Chrome 97, Firefox 114, Safari 26.4 or newer) and https. Not through iCloud Private Relay.
+- **Node.js:** macOS, Windows, or Linux with **glibc 2.38 or newer** (Ubuntu 24.04, Debian 13; not Ubuntu 22.04, not Alpine).
+- **The Sia SDK runs in a Web Worker**, so that large uploads do not make the page stand still. Vite (5 and 8) and webpack 5 find it by themselves. If the worker cannot be
+  started (a Content Security Policy without `worker-src 'self'`, a bundler that does not know workers), everything works in the page, and an upload of more than 24 MiB can
+  stop it for up to about a second. With `localStorage.debug = 's5js:indexd'` the console says so.
+- **webpack 5** stops at `fs`, `url` and `path`, which only the Node.js side uses. Tell it to leave them out: `resolve: { fallback: { fs: false, url: false, path: false } }`. Vite needs nothing.
+- **An App ID**, once for your app: run `generateAppId()`, put the result into your source, and never change it.
+  *Another ID means other, empty storage for every user.*
+
+### Connecting
+
+```ts
+import { S5Indexd } from '@julesl23/s5js/indexd';
+
+const result = await S5Indexd.connect({
+  seedPhrase,                                    // the user's S5 seed phrase; used on this device only, not stored
+  app: { id: APP_ID, name: 'Notes', description: 'Your notes', serviceUrl: 'https://notes.example' },
+});
+
+let s5;
+if (result.status === 'approval-required') {
+  // First time on this device: the user approves the app on a page of the indexer.
+  button.onclick = () => window.open(result.approvalUrl);   // from a click, or the browser blocks it; always an https address
+  s5 = await result.approved();                             // rejects with S5IndexdApprovalError / S5IndexdAppLimitError
+} else {
+  s5 = result.s5;                                           // later: at once, also without a connection
+}
+
+s5.on('status', (event) => { /* see "Events" */ });
+await s5.fs.put('home/notes/a.txt', 'hello');
+```
+
+| Option | Meaning |
+|---|---|
+| `indexerUrl` | Another indexer. Default `https://sia.storage`. Must be https; http only for this machine (`http://localhost:9982`). The same goes for `app.serviceUrl`, `app.logoUrl` and `app.callbackUrl` |
+| `storage` | Where saves are kept on the device. Browser: IndexedDB. **Node: required**, `directoryStore('/var/lib/my-app')`; one process per folder (after a crash of another container on the same volume, the next one waits up to 15 seconds). It is created readable for its own user only. `'memory'`: for tests and short scripts, where "saved" means nothing until `flush()` has resolved |
+| `upload.everyMs`, `upload.meteredEveryMs` | How often changes are uploaded while they keep coming: 5 and 60 minutes, both at least 5. A larger `everyMs` saves traffic and leaves the user's last changes on one device for longer |
+| `warnBeforeClosing` | `false`: the browser does not ask "Leave site?" while changes are not uploaded. Default `true` |
+| `maxWaitingBytes` | How much may wait on the device (default 1 GiB) |
+| `autoMaintain` | `false`: cleanup runs only when you call `maintain()` |
+
+If `approved()` rejects, call `connect()` again: a link can be used once.
+
+### Saved is not uploaded
+
+This is the one difference every app must know. **`put` resolves when the change is on this device**, encrypted and
+flushed to disk. It is uploaded later, together with others.
+
+| A change is | It survives | It does not survive |
+|---|---|---|
+| **saved** (`put` has resolved) | a closed tab, a crash, a restart | the loss of the device; the user clearing the browser's data |
+| **uploaded** (`uploaded` event, `flush()` has resolved) | the loss of the device | |
+
+- **When uploads run:** 15 seconds after the last change; at once when the user leaves the app, opens it again with changes left from before, or when 40 MiB of new
+  files are waiting. While somebody goes on changing things without a break, every 5 minutes. Somebody who makes many short breaks gets a few uploads at once and then one every
+  5 minutes; two are always kept for leaving. **On a metered connection** (mobile data, as far as the browser says so): a minute after the first change, then every 60 minutes.
+- **Closing the page while something is not uploaded:** the upload begins, and the browser asks "Leave site?". Browsers choose the words, and ask only if the user has done something in
+  the page. Phones usually do not ask.
+- **Show your users whether they are safe.** Nobody can know that work which looks saved is on one device only:
+
+  ```ts
+  const show = () => {
+    const { waiting, blocked } = s5.status();
+    badge.textContent = waiting.folders === 0 ? 'All changes saved online' : blocked ? 'Saved on this device only' : 'Saving online …';
+  };
+  s5.on('status', show);
+  show();
+  ```
+- **`await s5.flush()`** uploads now and resolves when everything saved before the call is stored. Use it before you tell a server that
+  the data is there, and at the end of a script. Do not call it after every save: each call sends about 70 MiB.
+  It takes a few seconds, but **just after the app was opened it can take a minute or more**, so do not let a user wait for it without saying so.
+- **What can still be lost:** changes of the last seconds if the page is closed in spite of the question, and everything since the last upload if the device was offline. They wait on the
+  device until the app is opened again. If the device is lost or erased in between, those changes are lost, and nobody can know that they existed.
+- **A browser may delete what it stores:** Safari after seven days without a visit, any browser when the disk is full, a private window when it is
+  closed. `s5.status().localStorage.persistent` says whether the browser has promised to keep it.
+- **More than 1 GiB waiting:** `put` rejects with `S5IndexdWaitingLimitError`. Nothing was saved, and nothing saved earlier is touched. Deletes and
+  smaller versions always pass.
+
+```ts
+s5.status();         // { online, waiting: { files, bytes, since, … }, uploading, lastUploadAt, blocked?, storage, localStorage }
+await s5.waiting();  // paths that are only on this device, so an app can mark them
+```
+
+### Two devices
+
+A device that was offline puts its changes onto what others have stored meanwhile. Nothing that was saved is thrown away:
+
+- Changes in different files are simply joined.
+- **If both devices changed the same file, both are kept.** The stored one keeps the name. This device's version is stored beside it:
+
+  ```
+  <name> (conflict YYYY-MM-DD xxxx).<extension>          a (conflict 2026-12-21 3f9c).txt
+  ```
+
+  The pattern never changes. `parseConflictCopyName(name)` returns `{ originalName, date }` or `undefined`. The app gets one
+  `conflict` event for each copy, also if it was closed when the copy was made.
+- Versions are compared, not calls. Saving the content a file already has, or moving a file away and back, is no change, so another device's newer
+  version stays.
+- A delete never removes a version this device has not seen, and a folder is not removed if another device has put something into it.
+
+**Read a file again after `conflict` or `folders-changed`, before you save it.** An app that saves its old text from memory would
+replace the other device's. After a conflict the library catches this once, by making a second copy; after `folders-changed` it cannot.
+
+**Many writers under one seed** (several servers, a group of agents): *let each writer save only into its own folder
+(`home/agents/<name>/…`), and let every shared file have exactly one writer.* Everyone may read everything. Writers that share a folder refuse each
+other's uploads, and each refusal costs its 70 MiB again: with ten busy writers in one folder about a quarter of the uploads, with fifty four out of five.
+Such a writer gets `upload-blocked` with `write-conflict`. Within one program, use one `S5Indexd` instance for all.
+
+### Events
+
+`s5.on('status', listener)` returns a function that removes the listener. Every open tab gets every event.
+
+| `event.type` | When |
+|---|---|
+| `waiting` | Something is waiting where nothing was before |
+| `uploaded` | `paths` (folders) are stored; `remaining` files still wait |
+| `upload-blocked` | Uploads have stopped: `reason`, `error`, sometimes `path` |
+| `upload-resumed` | They work again |
+| `conflict` | `path`, and `copyPath` if this device's version is now beside it. Without `copyPath` a delete was not carried out |
+| `folders-changed` | Folders opened here look different: `paths` |
+| `write-superseded` | An upload lost against another one of the same seconds. Its changes are being put back; nothing to do |
+| `space-freeing` | A delete was uploaded while the storage is full: `bytes` come back at `from`, at the earliest |
+| `cleanup-stopped` | Cleanup deleted nothing, and why |
+
+`reason` is one of `offline`, `indexer-unavailable`, `storage-full`, `approval-withdrawn`, `account-emptied`, `access-refused`, `clock`,
+`update-required`, `folder-unreadable`, `local-storage`, `too-slow`, `write-conflict`. **Saves go on in all of these cases.**
+
+### When the user withdraws the approval
+
+If a user removes the app from their Sia account (sia.storage calls it "Disconnect" and warns before), **the app's data there is deleted for good**.
+Approving again gives empty storage. Give your app a name of its own: users see it in that list. The library tells the cases
+apart and never uploads into an emptied account by itself, because the user may have wanted the data gone.
+
+| `reason` | Tell the user something like |
+|---|---|
+| `approval-withdrawn` (`filesHere`, `filesNotUploaded`) | "This app no longer has access to your Sia storage. The files it kept there are being deleted, and approving the app again will not bring them back. This device still has 12 files, 3 of which were never uploaded. Do not clear the browser's data." |
+| `clock` | "This device's clock is wrong. Uploads continue when it has been corrected. Nothing has been deleted." |
+| `access-refused` | "Your Sia storage refuses this app." The reason is not known, so do not say that files are gone |
+| `account-emptied` (`filesHere`, `filesGone`) | "The app is connected again, but its storage is empty. This device still has 12 files. Upload them? 240 files that were only in the storage are gone." |
+
+```ts
+const step = await s5.requestApproval();          // a new link, as from connect()
+await step.approved();                            // S5IndexdApprovalError 'removal-in-progress': try again in about 15 minutes
+await s5.resolveEmptiedAccount('upload');         // or 'discard'. Only after asking the user
+```
+
+### Full storage
+
+Saves go on, and deletes still go up. **Deleted space comes back after 24 hours at the earliest**, and only while the app is open, because old versions are kept that long.
+`space-freeing` and `s5.status().storage.freeing` say how much and when, for example "Deleted. About 5 GB will be free from tomorrow, 10:05, when the app is open."
+If `bytes` is 0, the files shared their storage with files that are still there: "The space comes back only when the app tidies up."
+
+`await s5.account()` returns `{ maxBytes, usedBytes, remainingBytes }`. `await s5.maintain()` deletes old versions and merges nearly empty
+storage; it also runs by itself, once a day after an upload or while the storage is full.
+
+### What it costs
+
+Sia stores in slabs. **Every upload sends about 70 MiB (57 to 79 measured) and uses 12 MiB of the account, however little has changed.** That is why uploads are collected.
+
+| `everyMs` | Sent per hour, at most, per device | Used per hour |
+|---|---|---|
+| 5 minutes (default, the least) | about 840 MiB | 144 MiB |
+| 15 minutes | about 280 MiB | 48 MiB |
+| 60 minutes (metered) | about 70 MiB | 12 MiB |
+
+Replaced versions stay for up to two days: at most about 2.3 GiB for an app in use 8 hours a day at the default, 770 MiB at 15 minutes, and up to 6.8 GiB for one that
+saves day and night at the default. An hour can begin with up to six uploads more than the table says.
+
+### Closing, signing out, updating
+
+- `await s5.close()` stops and returns how many changes are waiting. They stay on the device, encrypted.
+- `await s5.signOut()` removes everything of this user from the device. While changes wait it removes nothing and rejects with
+  `S5IndexdWaitingChangesError`; call `flush()` first, or `signOut({ discardWaiting: true })` after asking the user.
+- **An old tab beside a new release of your app:** if the new one has converted the storage, every call in the old tab rejects with
+  `S5IndexdUpdateRequiredError` (`reason: 'newer-tab'`, `saved: false`). *Do not reload by yourself.* Keep the unsaved content where the page finds it after a
+  reload (`sessionStorage`), ask the user, reload, and save it again.
+
+### Errors
+
+Each class has a stable `code`, `retryable`, and a guard (`isS5IndexdStorageFullError(e)` and so on), exported from `@julesl23/s5js/indexd`. The text of the
+indexer or SDK, if any, is in `indexerText`.
+
+| Class | From | Meaning |
+|---|---|---|
+| `S5IndexdLocalStorageError` | `put` and other changes | The device could not store it. **Nothing was saved** |
+| `S5IndexdWaitingLimitError` | `put` and other changes | Too much is waiting. **Nothing was saved** |
+| `S5IndexdUpdateRequiredError` | every call, `flush()`, `connect()` | A newer release is in use |
+| `S5IndexdStorageFullError` | `flush()` | With `freeing` and `reserveBytes` |
+| `S5IndexdWriteConflictError` | `flush()` | Other devices were first, three times in a row |
+| `S5IndexdAccountEmptiedError` | `flush()` | The app has to decide first |
+| `S5IndexerUnavailableError` | `flush()`, `account()`, reads with `fresh: true` | No connection, or no proper answer. Retryable |
+| `S5IndexdApprovalError`, `S5IndexdAppLimitError`, `S5IndexdEnvironmentError` | connecting | See `reason` |
+| `S5IndexdWaitingChangesError` | `signOut()` | |
+| `S5IndexdUnsupportedError` | see below | |
+| `S5IndexdClosedError` | every call after `close()` or `signOut()` | |
+
+Reads give the same errors as with a portal (`S5DirectoryLoadError`, `S5BlobUnavailableError`, …). A folder this device has never opened cannot be read or
+changed offline.
+
+### Not supported in this version
+
+`getPublicDirectoryKey`, `getPublicDirectoryKeyFrom`, `readFromPublicDirectory`, `uploadBlobWithoutEncryption`, `uploadBlobEncrypted`, `uploadFileEncrypted`,
+`openFileEncrypted`, `forgetUpload` and paths that begin with `fs5://` reject with `S5IndexdUnsupportedError`. There is no sharing between users. A file is read and
+saved in one piece, so its size is limited by memory and by `maxWaitingBytes`.
+
+### Security
+
+- The seed phrase, the Sia recovery phrase made from it and the App Key never leave the device, are never logged, and are returned by no call. **Never send them to your server**, and
+  never use one user's for another. If an App Key leaks, the user has to remove the app from their Sia account.
+- Everything on the device is encrypted with a key made from the seed, names and paths included. Somebody who can write to the device's storage but does not know the seed can delete it or put an older state back, but not change it unnoticed. Everything in the Sia account is encrypted by the Sia SDK.
+- The user's S5 seed plus their Sia account restore everything that was uploaded, on any device. Without the seed nothing can be read.
+
 ## Performance Considerations
 
 - **Directory Caching**: Directory metadata is cached during path traversal
@@ -3180,13 +3397,13 @@ Different export paths allow you to include only what you need:
 
 ```javascript
 // Full bundle (273KB uncompressed, 70KB gzipped)
-import { S5, MediaProcessor } from "@s5-dev/s5js";
+import { S5, MediaProcessor } from "@julesl23/s5js";
 
 // Core only - no media features (195KB uncompressed, 51KB gzipped)
-import { S5, FS5 } from "s5/core";
+import { S5, FS5 } from "@julesl23/s5js/core";
 
 // Media only - for lazy loading (79KB uncompressed, 19KB gzipped)
-import { MediaProcessor } from "s5/media";
+import { MediaProcessor } from "@julesl23/s5js/media";
 ```
 
 ### Tree Shaking
@@ -3240,8 +3457,8 @@ The Advanced CID API provides direct access to Content Identifiers (CIDs) for po
 ### Installation
 
 ```typescript
-import { S5 } from 's5';
-import { FS5Advanced, formatCID, parseCID, verifyCID } from 's5/advanced';
+import { S5 } from '@julesl23/s5js';
+import { FS5Advanced, formatCID, parseCID, verifyCID } from '@julesl23/s5js/advanced';
 ```
 
 ### FS5Advanced Class
@@ -3283,7 +3500,7 @@ async pathToCID(path: string, options?: { fresh?: boolean }): Promise<Uint8Array
 **Example:**
 
 ```typescript
-const s5 = await S5.create();
+const s5 = await S5.create({ initialPeers: ["wss://z2D...@s5.example.com/s5/p2p"] });
 await s5.recoverIdentityFromSeedPhrase(seedPhrase);
 
 const advanced = new FS5Advanced(s5.fs);
@@ -3321,7 +3538,7 @@ async pathToBlobCID(path: string): Promise<string>
 **Example:**
 
 ```typescript
-const s5 = await S5.create();
+const s5 = await S5.create({ initialPeers: ["wss://z2D...@s5.example.com/s5/p2p"] });
 await s5.recoverIdentityFromSeedPhrase(seedPhrase);
 
 const advanced = new FS5Advanced(s5.fs);
@@ -3611,7 +3828,7 @@ async function verifyCID(
 **Example:**
 
 ```typescript
-import { JSCryptoImplementation } from 's5/core';
+import { JSCryptoImplementation } from '@julesl23/s5js/core';
 
 const crypto = new JSCryptoImplementation();
 const data = new TextEncoder().encode('Hello, World!');
@@ -3665,12 +3882,12 @@ console.log(`File CID: ${hexString}`);
 Here's a comprehensive example showing the Advanced CID API workflow:
 
 ```typescript
-import { S5 } from 's5';
-import { FS5Advanced, formatCID, parseCID, verifyCID } from 's5/advanced';
-import { JSCryptoImplementation } from 's5/core';
+import { S5 } from '@julesl23/s5js';
+import { FS5Advanced, formatCID, parseCID, verifyCID } from '@julesl23/s5js/advanced';
+import { JSCryptoImplementation } from '@julesl23/s5js/core';
 
 // Initialize S5
-const s5 = await S5.create();
+const s5 = await S5.create({ initialPeers: ["wss://z2D...@s5.example.com/s5/p2p"] });
 const seedPhrase = s5.generateSeedPhrase();
 await s5.recoverIdentityFromSeedPhrase(seedPhrase);
 
@@ -3722,7 +3939,7 @@ console.log(tempData); // "Temporary content"
 
 The Advanced API export is optimized for tree-shaking:
 
-- **Advanced bundle**: 59.53 KB compressed (brotli)
+- **Advanced bundle**: 93 KB compressed (brotli)
 - **Includes**: Core functionality + CID utilities
 - **Tree-shakeable**: Only imported functions are included
 
@@ -3749,10 +3966,8 @@ import type {
   PutOptions,
   ListOptions,
   GetOptions,
-  ListResult,
-  PutWithCIDResult,
-  MetadataWithCIDResult
-} from 's5/advanced';
+  ListResult
+} from '@julesl23/s5js/advanced';
 ```
 
 ## Next Steps

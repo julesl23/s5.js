@@ -8,7 +8,7 @@ An enhanced JavaScript/TypeScript SDK for the S5 decentralized storage network, 
 - 📁 **Directory Support**: Full directory tree management with recursive operations
 - 🔄 **Cursor Pagination**: Efficient handling of large directories
 - ⚡ **Directory Caching**: Read-through metadata cache with in-flight coalescing — reads sharing a path prefix fetch each ancestor once (up to 5.6× faster on multi-read pages)
-- 🔐 **Built-in Encryption**: Automatic encryption for private data
+- 🔐 **Built-in Encryption**: XChaCha20-Poly1305 for the files you ask it for (`put(path, data, { encryption })`). [Read what it does and does not protect](docs/API.md#security-considerations)
 - 📦 **CBOR Serialization**: Deterministic encoding for cross-platform compatibility
 - 🌐 **Browser & Node.js**: Works in both environments
 - 🗂️ **HAMT Sharding**: Automatic directory sharding from 1,000 entries on
@@ -48,7 +48,7 @@ See the [API Documentation](https://github.com/julesl23/s5.js/blob/main/docs/API
 Install the enhanced S5.js SDK with npm:
 
 ```bash
-npm install @s5-dev/s5js
+npm install @julesl23/s5js
 ```
 
 **Prerequisites:**
@@ -76,7 +76,7 @@ npm test
 ## Quick Start
 
 ```typescript
-import { S5 } from "@s5-dev/s5js";
+import { S5 } from "@julesl23/s5js";
 
 // Create S5 instance and connect to real S5 portal
 const s5 = await S5.create({
@@ -116,11 +116,11 @@ for await (const item of s5.fs.list("home/documents")) {
 ### Advanced Usage
 
 ```typescript
-import { DirectoryWalker, BatchOperations, MediaProcessor } from "@s5-dev/s5js";
+import { DirectoryWalker, BatchOperations, MediaProcessor } from "@julesl23/s5js";
 
 // Recursive directory traversal
-const walker = new DirectoryWalker(s5.fs, '/');
-for await (const entry of walker.walk("home", { maxDepth: 3 })) {
+const walker = new DirectoryWalker(s5.fs, "home");
+for await (const entry of walker.walk({ maxDepth: 3 })) {
   console.log(`${entry.path} (${entry.type})`);
 }
 
@@ -219,6 +219,32 @@ if (newsPk) {
 const root = await viewerFs.getPublicDirectoryKeyFrom(pubKey, "");
 // root === pubKey (byte-for-byte)
 ```
+
+### Storage on the User's Own Sia Account (experimental)
+
+`@julesl23/s5js/indexd` stores files in the user's own Sia storage account, without a portal, S5 peers or a server of yours. The file system is the same.
+
+```bash
+npm install @julesl23/s5js@indexd @siafoundation/sia-storage@0.2.0
+```
+
+```typescript
+import { S5Indexd } from '@julesl23/s5js/indexd';
+
+const result = await S5Indexd.connect({
+  seedPhrase,
+  app: { id: APP_ID, name: 'Notes', description: 'Your notes', serviceUrl: 'https://notes.example' }, // id: once, from generateAppId()
+});
+const s5 = result.status === 'connected' ? result.s5 : await result.approved(); // first time: show result.approvalUrl
+
+await s5.fs.put('home/a.txt', 'hello'); // saved on this device, also offline
+await s5.flush();                       // uploaded
+```
+
+**`put` resolves when the change is on the device, not when it is uploaded.** The upload follows by itself: 15 seconds after the last change, at once when the user leaves the app,
+and every 5 minutes while changes keep coming. Closing the page before that makes the browser ask first. Each upload sends about 70 MiB or more, however little has changed.
+Read [what that means for your app](./docs/API.md#indexd-backend-experimental) first: what can be lost, what it costs, and what to tell the user.
+Tried out on sia.storage with Chrome and Node, not with Safari or phones. Node.js on Linux needs glibc 2.38 or newer.
 
 ### Debugging
 
@@ -380,20 +406,23 @@ For production deployments, these benchmarks confirm the implementation is ready
 The library supports multiple import strategies to optimize bundle size:
 
 ```javascript
-// Full bundle (~70KB compressed with brotli)
-import { S5, MediaProcessor } from "s5";
+// Full bundle (~93 KB brotli)
+import { S5, MediaProcessor } from "@julesl23/s5js";
 
-// Core only - no media features (~68KB compressed)
-import { S5, FS5 } from "s5/core";
+// Core only - no media features (~92 KB brotli)
+import { S5, FS5 } from "@julesl23/s5js/core";
 
-// Media only - for lazy loading (~10KB compressed)
-import { MediaProcessor } from "s5/media";
+// Media only - for lazy loading (~10 KB brotli)
+import { MediaProcessor } from "@julesl23/s5js/media";
 
-// Advanced CID API - for power users (~69KB compressed)
-import { FS5Advanced, formatCID, parseCID } from "s5/advanced";
+// Advanced CID API - for power users (~93 KB brotli)
+import { FS5Advanced, formatCID, parseCID } from "@julesl23/s5js/advanced";
+
+// Storage on the user's own Sia account - experimental, needs the Sia SDK
+import { S5Indexd } from "@julesl23/s5js/indexd";
 
 // Dynamic import for code-splitting
-const { MediaProcessor } = await import("s5/media");
+const { MediaProcessor } = await import("@julesl23/s5js/media");
 ```
 
 Monitor bundle sizes with:
@@ -421,11 +450,16 @@ For power users who need direct access to Content Identifiers (CIDs), the Advanc
 ### Quick Example
 
 ```typescript
-import { S5 } from "s5";
-import { FS5Advanced, formatCID, parseCID } from "s5/advanced";
+import { S5 } from "@julesl23/s5js";
+import { FS5Advanced, formatCID, parseCID } from "@julesl23/s5js/advanced";
 
 // Setup
-const s5 = await S5.create();
+const s5 = await S5.create({
+  initialPeers: [
+    // the address of an S5 node, for example the one of your portal
+    "wss://z2D...@s5.example.com/s5/p2p"
+  ]
+});
 await s5.recoverIdentityFromSeedPhrase(seedPhrase);
 const advanced = new FS5Advanced(s5.fs);
 
@@ -469,7 +503,7 @@ See the [Advanced API Documentation](https://github.com/julesl23/s5.js/blob/main
 
 ## Encryption
 
-Enhanced S5.js includes **built-in encryption** using XChaCha20-Poly1305, providing both confidentiality and integrity for sensitive data.
+Enhanced S5.js can encrypt the files you ask it for, with XChaCha20-Poly1305. **Read [what it does not protect](#security-considerations) before you rely on it.**
 
 ### Basic Encryption
 
@@ -514,11 +548,13 @@ const content = await s5.fs.get("home/private/document.txt");
 
 ### Security Considerations
 
-⚠️ **Important**: Encryption keys are stored in directory metadata. Anyone with directory read access can decrypt files. This design provides:
+⚠️ **Important**: A file's encryption key is stored in its folder, and folders are not encrypted (only the root folder is). So:
 
-- ✅ Convenience: No separate key management needed
-- ✅ Automatic decryption with directory access
-- ⚠️ Access control: Secure your directory access credentials
+- Whoever has a folder's address, or its stored content, as a portal does, finds the keys of its files there and can read them.
+- The names, sizes and dates of files are not encrypted.
+- **If a portal must not be able to read a file**, encrypt it in your app before `put`, and keep that key out of S5.
+
+What it does give: someone who has only the stored file, and not its folder, cannot read it, and your app needs no key management of its own.
 
 For complete encryption documentation, examples, and security best practices, see the [Encryption section in API.md](https://github.com/julesl23/s5.js/blob/main/docs/API.md#encryption).
 
@@ -794,7 +830,7 @@ npx http-server -p 8081
 ### Media Processing API Usage
 
 ```javascript
-import { MediaProcessor } from 's5/media';
+import { MediaProcessor } from '@julesl23/s5js/media';
 
 // Initialize (automatic in browser)
 await MediaProcessor.initialize();
@@ -927,7 +963,7 @@ node test/integration/test-media-real.js
 # 4. Verify bundle size
 npm run build
 brotli -f -k dist/src/index.js
-du -h dist/src/index.js.br  # Should show ~60 KB
+du -h dist/src/index.js.br  # Should show ~93 KB
 ```
 
 **Status**: All Milestone 5 deliverables complete and ready for review.

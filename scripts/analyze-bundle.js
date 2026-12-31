@@ -57,6 +57,12 @@ const bundles = [
     description: 'Complete SDK with all features',
     expectedMaxSizeKB: 700, // Total budget from grant
   },
+  {
+    name: 'Indexd',
+    entryPoint: 'dist/src/exports/indexd.js',
+    description: "Optional backend: the user's own Sia storage account (without the Sia SDK itself)",
+    expectedMaxSizeKB: 400,
+  },
 ];
 
 // Size formatting helper
@@ -114,6 +120,7 @@ async function bundleEntryPoint(config) {
         'express', // Server-only
         'cors', // Server-only
         'dotenv', // Server-only
+        '@siafoundation/sia-storage', // Optional peer dependency of the indexd entry
       ],
       logLevel: 'warning',
     });
@@ -283,14 +290,14 @@ The modular export structure enables consumers to import only what they need:
 1. **Use modular imports** to reduce bundle size:
    \`\`\`javascript
    // Import only what you need
-   import { S5, FS5 } from 's5/core';  // Smaller bundle
-   import { MediaProcessor } from 's5/media';  // Add media when needed
+   import { S5, FS5 } from '@julesl23/s5js/core';  // Smaller bundle
+   import { MediaProcessor } from '@julesl23/s5js/media';  // Add media when needed
    \`\`\`
 
 2. **Lazy-load media processing** for optimal initial load:
    \`\`\`javascript
    // Media modules use dynamic imports internally
-   const media = await import('s5/media');
+   const media = await import('@julesl23/s5js/media');
    await media.MediaProcessor.initialize();
    \`\`\`
 
@@ -319,7 +326,7 @@ The modular export structure enables consumers to import only what they need:
 The library uses a modular export structure with separate entry points:
 
 1. **Main export** (\`s5\`): Full SDK with all features
-2. **Core export** (\`s5/core\`): File system operations only
+2. **Core export** (\`@julesl23/s5js/core\`): File system operations only
 3. **Media export** (\`s5/media\`): Media processing with lazy loading
 4. **Advanced export** (\`s5/advanced\`): CID-aware API for power users
 

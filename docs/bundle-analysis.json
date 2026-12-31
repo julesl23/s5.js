@@ -1,17 +1,17 @@
 {
-  "timestamp": "2026-05-23T06:21:42.290Z",
+  "timestamp": "2026-12-31T04:43:44.772Z",
   "bundles": [
     {
       "name": "Core",
       "description": "File system operations without media processing",
       "entryPoint": "dist/src/exports/core.js",
       "sizes": {
-        "raw": 258613,
-        "gzipped": 84252,
-        "brotli": 70096
+        "raw": 340374,
+        "gzipped": 112199,
+        "brotli": 93939
       },
       "metadata": {
-        "inputs": 301,
+        "inputs": 317,
         "modules": 1
       }
     },
@@ -34,12 +34,12 @@
       "description": "Advanced CID-aware API with core functionality",
       "entryPoint": "dist/src/exports/advanced.js",
       "sizes": {
-        "raw": 261705,
-        "gzipped": 85535,
-        "brotli": 71027
+        "raw": 343858,
+        "gzipped": 113731,
+        "brotli": 94833
       },
       "metadata": {
-        "inputs": 303,
+        "inputs": 319,
         "modules": 1
       }
     },
@@ -48,27 +48,41 @@
       "description": "Complete SDK with all features",
       "entryPoint": "dist/src/index.js",
       "sizes": {
-        "raw": 264267,
-        "gzipped": 86165,
-        "brotli": 71484
+        "raw": 346420,
+        "gzipped": 114443,
+        "brotli": 95461
       },
       "metadata": {
-        "inputs": 302,
+        "inputs": 318,
+        "modules": 1
+      }
+    },
+    {
+      "name": "Indexd",
+      "description": "Optional backend: the user's own Sia storage account (without the Sia SDK itself)",
+      "entryPoint": "dist/src/exports/indexd.js",
+      "sizes": {
+        "raw": 407710,
+        "gzipped": 140813,
+        "brotli": 117820
+      },
+      "metadata": {
+        "inputs": 112,
         "modules": 1
       }
     }
   ],
   "treeShaking": {
-    "coreSize": 70096,
+    "coreSize": 93939,
     "mediaSize": 10028,
-    "fullSize": 71484,
-    "combined": 80124,
-    "savings": 8640,
-    "efficiency": 10.783285906844391
+    "fullSize": 95461,
+    "combined": 103967,
+    "savings": 8506,
+    "efficiency": 8.181442188386699
   },
   "compliance": {
     "target": 716800,
-    "actual": 71484,
+    "actual": 95461,
     "status": true
   }
 }

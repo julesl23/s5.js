@@ -2,6 +2,7 @@ import { describe, test, expect } from "vitest";
 import * as full from "../../src/index.js";
 import * as core from "../../src/exports/core.js";
 import * as advanced from "../../src/exports/advanced.js";
+import * as indexd from "../../src/exports/indexd.js";
 
 /**
  * Every typed error documented in docs/API.md must be importable, with its guard, from every
@@ -33,6 +34,19 @@ describe("public error exports", () => {
       expect(missing).toEqual([]);
     });
   }
+
+  // T5.10
+  test("@julesl23/s5js/indexd exports its errors, their guards and the calls an app needs; the other entries do not", () => {
+    const names = ["StorageFull", "AppLimit", "Approval", "Environment", "Unsupported", "WriteConflict", "LocalStorage", "WaitingLimit", "AccountEmptied", "UpdateRequired", "WaitingChanges", "Closed"].map((n) => `S5Indexd${n}Error`).concat("S5IndexerUnavailableError");
+    const entry = indexd as Record<string, unknown>;
+    for (const n of names.flatMap((e) => [e, `is${e}`])) {
+      expect([n, typeof entry[n]]).toEqual([n, "function"]);
+      for (const [, other] of ENTRY_POINTS) expect(other[n]).toBeUndefined();
+    }
+    for (const n of ["S5Indexd", "generateAppId", "directoryStore", "parseConflictCopyName"]) expect(typeof entry[n]).toBe("function");
+    expect(entry.connectWith).toBeUndefined();
+    expect(entry.PortError).toBeUndefined();
+  });
 
   test("large files: the calls exist on fs, their types from every entry point, and the inner parts stay inside", async () => {
     for (const [, entry] of ENTRY_POINTS) {

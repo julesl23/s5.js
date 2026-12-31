@@ -1,6 +1,6 @@
 # S5.js Bundle Analysis Report
 
-**Generated:** 2026-05-23T06:21:42.289Z
+**Generated:** 2026-12-31T04:43:44.771Z
 
 ## Executive Summary
 
@@ -10,20 +10,21 @@ This report analyzes bundle sizes for different entry points of the S5.js librar
 
 | Bundle | Raw | Gzip | Brotli | Status |
 |--------|-----|------|--------|--------|
-| Core | 252.55 KB | 82.28 KB | 68.45 KB | ✅ Pass |
+| Core | 332.40 KB | 109.57 KB | 91.74 KB | ✅ Pass |
 | Media | 35.98 KB | 11.03 KB | 9.79 KB | ✅ Pass |
-| Advanced | 255.57 KB | 83.53 KB | 69.36 KB | ✅ Pass |
-| Full | 258.07 KB | 84.15 KB | 69.81 KB | ✅ Pass |
+| Advanced | 335.80 KB | 111.07 KB | 92.61 KB | ✅ Pass |
+| Full | 338.30 KB | 111.76 KB | 93.22 KB | ✅ Pass |
+| Indexd | 398.15 KB | 137.51 KB | 115.06 KB | ✅ Pass |
 
 ## Tree-Shaking Analysis
 
 The modular export structure enables consumers to import only what they need:
 
-- **Core only:** 68.45 KB (excludes media processing)
+- **Core only:** 91.74 KB (excludes media processing)
 - **Media only:** 9.79 KB (media processing modules)
-- **Full bundle:** 69.81 KB (all features)
-- **Combined (Core + Media):** 78.25 KB
-- **Shared code savings:** 8.44 KB (10.8% efficiency)
+- **Full bundle:** 93.22 KB (all features)
+- **Combined (Core + Media):** 101.53 KB
+- **Shared code savings:** 8.31 KB (8.2% efficiency)
 
 ## Detailed Breakdown
 
@@ -34,12 +35,12 @@ The modular export structure enables consumers to import only what they need:
 **Entry Point:** `dist/src/exports/core.js`
 
 **Sizes:**
-- Raw: 252.55 KB
-- Gzipped: 82.28 KB (32.6% of raw)
-- Brotli: 68.45 KB (27.1% of raw)
+- Raw: 332.40 KB
+- Gzipped: 109.57 KB (33.0% of raw)
+- Brotli: 91.74 KB (27.6% of raw)
 
 **Metadata:**
-- Input files: 301
+- Input files: 317
 - Output modules: 1
 
 ### Media
@@ -64,12 +65,12 @@ The modular export structure enables consumers to import only what they need:
 **Entry Point:** `dist/src/exports/advanced.js`
 
 **Sizes:**
-- Raw: 255.57 KB
-- Gzipped: 83.53 KB (32.7% of raw)
-- Brotli: 69.36 KB (27.1% of raw)
+- Raw: 335.80 KB
+- Gzipped: 111.07 KB (33.1% of raw)
+- Brotli: 92.61 KB (27.6% of raw)
 
 **Metadata:**
-- Input files: 303
+- Input files: 319
 - Output modules: 1
 
 ### Full
@@ -79,31 +80,46 @@ The modular export structure enables consumers to import only what they need:
 **Entry Point:** `dist/src/index.js`
 
 **Sizes:**
-- Raw: 258.07 KB
-- Gzipped: 84.15 KB (32.6% of raw)
-- Brotli: 69.81 KB (27.0% of raw)
+- Raw: 338.30 KB
+- Gzipped: 111.76 KB (33.0% of raw)
+- Brotli: 93.22 KB (27.6% of raw)
 
 **Metadata:**
-- Input files: 302
+- Input files: 318
+- Output modules: 1
+
+### Indexd
+
+**Description:** Optional backend: the user's own Sia storage account (without the Sia SDK itself)
+
+**Entry Point:** `dist/src/exports/indexd.js`
+
+**Sizes:**
+- Raw: 398.15 KB
+- Gzipped: 137.51 KB (34.5% of raw)
+- Brotli: 115.06 KB (28.9% of raw)
+
+**Metadata:**
+- Input files: 112
 - Output modules: 1
 
 ## Recommendations
 
-✅ **Full bundle size is within the 700KB limit** (69.81 KB)
+✅ **Full bundle size is within the 700KB limit** (93.22 KB)
 
 ### For Application Developers:
 
 1. **Use modular imports** to reduce bundle size:
    ```javascript
    // Import only what you need
-   import { S5, FS5 } from 's5/core';  // Smaller bundle
-   import { MediaProcessor } from 's5/media';  // Add media when needed
+   import { S5, FS5 } from '@julesl23/s5js/core';  // Smaller bundle
+   import { MediaProcessor } from '@julesl23/s5js/media';  // Add media when needed
    ```
 
 2. **Lazy-load media processing** for optimal initial load:
    ```javascript
    // Media modules use dynamic imports internally
-   const media = await import('s5/media');
+   const media = await import('@julesl23/s5js/media');
    await media.MediaProcessor.initialize();
    ```
 
@@ -115,9 +131,9 @@ The modular export structure enables consumers to import only what they need:
 
 **Status:** ✅ **COMPLIANT**
 
-- Full bundle (brotli): 69.81 KB
+- Full bundle (brotli): 93.22 KB
 - Target: 700 KB
-- Margin: 630.19 KB under budget
+- Margin: 606.78 KB under budget
 
 ## Technical Implementation
 
@@ -126,7 +142,7 @@ The modular export structure enables consumers to import only what they need:
 The library uses a modular export structure with separate entry points:
 
 1. **Main export** (`s5`): Full SDK with all features
-2. **Core export** (`s5/core`): File system operations only
+2. **Core export** (`@julesl23/s5js/core`): File system operations only
 3. **Media export** (`s5/media`): Media processing with lazy loading
 4. **Advanced export** (`s5/advanced`): CID-aware API for power users
 
