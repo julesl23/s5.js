@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Post-grant releases are summarised below. For exhaustive per-version notes (including production-hardening fixes across beta.2–beta.44), see [`docs/POST_GRANT_UPDATE.md`](docs/POST_GRANT_UPDATE.md).
 
+## [0.9.0-beta.64] - 2027-01-01
+
+Faster reading of small files. Nothing changes in what is stored, and no code has to be changed.
+
+### Changed
+
+- **Small files that were downloaded are kept and not downloaded again.** Until now nothing that came from a peer's address was kept, so that an unchanged file was loaded again at every
+  read. In memory, and in the browser's storage; `signOut()` removes them. See [Small files are kept](docs/API.md#small-files-are-kept-beta64).
+- **A slow source is no longer given up after 3 seconds.** The request goes on, and the next source, in the end the portal, is asked at once as well. Before, the
+  request was dropped, a second was waited, and the portal was asked from the beginning. A file that nobody delivers can now take 10 seconds and more to fail, where it was often 4.
+- **Folders open faster the first time in a session.** The wait for news about a folder that the device already knows ends as soon as every peer has answered that is connected or still connecting; before, it was always 250 ms for
+  each folder on the way.
+
+### Fixed
+
+- **Several uploads that lose their connection at the same moment are each tried again.** They were counted as failures in a row, so that the portal was taken for busy and some were not tried again.
+- **No upload is tried again while the portal is known to be in trouble.** One that was waiting for its second try sent it even if another upload had found the portal busy meanwhile, or the
+  portal had asked for a pause.
+- **`S5PortalError.attempts` says why an upload got no answer:** the network error's code or text is in `cause`, for example `ECONNRESET`. The message texts are unchanged.
+
 ## [0.9.0-beta.63] - 2026-12-31
 
 A new, optional way to store. For apps that use portals nothing changes: the bundles of the other entry points are the same as in beta.62, byte for byte.

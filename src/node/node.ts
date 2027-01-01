@@ -9,6 +9,7 @@ import { base64UrlNoPaddingEncode } from "../util/base64.js";
 import { debug } from "../util/debug.js";
 import { abortable } from "../util/abortable.js";
 import { abortableSleep, linkAbort, throwIfAborted } from "../util/abort.js";
+import { KeptFiles } from "./kept-files.js";
 import { P2P } from "./p2p.js";
 import { S5RegistryService } from "./registry.js";
 import { isPrivateAddress } from '../util/private-address.js';
@@ -24,10 +25,30 @@ export interface NodeDownloadOptions {
     exhaustedGraceMs?: number;
     /** Give up after this long without any connected peer (default: `timeoutMs`). For callers that have another source. */
     offlineMs?: number;
-    /** Accepted for interface compatibility; a bare node has no client-side cache. */
+    /** Do not use a file kept on this device: ask the network now. */
     bypassCache?: boolean;
+    /** `false`, for pieces of large files: like `bypassCache`, keep nothing either, and drop a source that is slow to answer. */
+    cache?: boolean;
+    /** Called once when no address is left to ask: another source may be asked now. Slow ones can still answer. */
+    onStalled?: () => void;
+    /** Called with `true` when an address that answers in time begins to send the content, and with `false` when that has ended. */
+    onSending?: (sending: boolean) => void;
+    /** True once the other sources have said that they do not have it: a late address gets only `exhaustedGraceMs` more then. */
+    othersHaveNothing?: () => boolean;
     /** Caller cancellation: stops the discovery wait and any in-flight request (`S5AbortError`). */
     signal?: AbortSignal;
+}
+
+/** One address that was asked for a blob. */
+interface Attempt {
+    state: 'asked' | 'answering' | 'ended';
+    /** No answer within `headersTimeoutMs`. It can still win, but the next source is asked meanwhile. */
+    late?: boolean;
+    controller: AbortController;
+    /** Ended by us because it is not needed any more: says nothing about the address. */
+    dropped?: boolean;
+    /** The content, once it was checked against the hash. */
+    bytes?: Uint8Array;
 }
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
@@ -38,6 +59,8 @@ export class S5Node implements S5APIInterface {
     p2p!: P2P;
     registry!: S5RegistryService;
     private blobDB!: KeyValueStore;
+    /** Small files that were downloaded. Undefined before `init`. */
+    kept?: KeptFiles;
 
     constructor(crypto: CryptoImplementation) {
         this.crypto = crypto;
@@ -73,13 +96,15 @@ export class S5Node implements S5APIInterface {
     /** Forget what this device stored about the network: the registry entries and blobs kept here. */
     async forgetDevice(): Promise<void> {
         await this.registry?.forgetDevice();
-        await this.blobDB?.clear?.();
+        if (this.kept) await this.kept.forget();
+        else await this.blobDB?.clear?.();
     }
 
     async init(openKeyValueStore: OpenKeyValueStoreFunction): Promise<void> {
         debug.node('S5Node.init() - s5.js beta.36');
         const p2p = await P2P.create(this.crypto);
         this.blobDB = await openKeyValueStore("s5_blob");
+        this.kept = new KeptFiles(this.crypto, this.blobDB);
         const registryDB = await openKeyValueStore("s5_registry");
         this.p2p = p2p;
         this.registry = new S5RegistryService(p2p, registryDB);
@@ -122,7 +147,9 @@ export class S5Node implements S5APIInterface {
      * @param timeoutMs        budget for the discovery LOOP only — an in-flight transfer is
      *                         never killed by it, exactly as before.
      * @param headersTimeoutMs per attempt, request → response headers. The reported failure
-     *                         mode is "accepts the connection but never responds".
+     *                         mode is "accepts the connection but never responds". Since beta.64
+     *                         the request goes on after it and the next source is asked as well;
+     *                         such a late one has until `timeoutMs` to begin.
      * @param bodyTimeoutMs    per attempt, armed only once headers have arrived. Bounds a
      *                         stalled stream without policing throughput.
      * @param exhaustedGraceMs how long to keep waiting after EVERY known location has been
@@ -146,23 +173,24 @@ export class S5Node implements S5APIInterface {
         // numbers: an object landing in a numeric budget made `Date.now() - start > {…}` always false
         // — the budget never expired (the beta.55 infinite wait, back). A bare S5Node is FS5's api
         // whenever there is no identity.
-        let timeoutMs: number;
-        let signal: AbortSignal | undefined;
-        let offlineMs = Infinity;
-        if (typeof timeoutOrOptions === 'object' && timeoutOrOptions !== null) {
-            signal = timeoutOrOptions.signal;
-            offlineMs = timeoutOrOptions.offlineMs ?? offlineMs;
-            timeoutMs = timeoutOrOptions.timeoutMs ?? 10000;
-            headersTimeoutMs = timeoutOrOptions.headersTimeoutMs ?? headersTimeoutMs;
-            bodyTimeoutMs = timeoutOrOptions.bodyTimeoutMs ?? bodyTimeoutMs;
-            exhaustedGraceMs = timeoutOrOptions.exhaustedGraceMs ?? exhaustedGraceMs;
-        } else {
-            timeoutMs = timeoutOrOptions;
-        }
+        const opts: NodeDownloadOptions = typeof timeoutOrOptions === 'object' && timeoutOrOptions !== null
+            ? timeoutOrOptions : { timeoutMs: timeoutOrOptions };
+        const { signal, offlineMs = Infinity, timeoutMs = 10000, cache = true } = opts;
+        headersTimeoutMs = opts.headersTimeoutMs ?? headersTimeoutMs;
+        bodyTimeoutMs = opts.bodyTimeoutMs ?? bodyTimeoutMs;
+        exhaustedGraceMs = opts.exhaustedGraceMs ?? exhaustedGraceMs;
+
         throwIfAborted(signal, 'read');
         hash[0] = 0x1f;
+        const digest = hash.slice(1);
+        if (cache && !opts.bypassCache) {
+            const kept = await this.kept?.find(digest);
+            if (kept) return kept;
+            throwIfAborted(signal, 'read');
+        }
         this.p2p.sendHashRequest(hash, [3, 5]);
         const hashStr = base64UrlNoPaddingEncode(hash);
+        const named = `(hash: ${hashStr.slice(0, 16)}...)`;
 
         debug.download('Download requested %O', {
             hash: hashStr.slice(0, 16) + '...',
@@ -171,127 +199,146 @@ export class S5Node implements S5APIInterface {
         });
 
         const startTime = Date.now();
-        let urlsAlreadyTried: Set<string> = new Set([]);
+        const attempts = new Map<string, Attempt>();
+        /** Addresses that were ended for another one, which has failed then. Asked again, but nobody waits for them. */
+        const again = new Set<string>();
+        const running = (which: (a: Attempt) => unknown = () => true) => [...attempts.values()].filter((a) => a.state !== 'ended' && which(a));
         let lastError: string | null = null;
         // Set once every known location has been tried and failed (null = not exhausted).
         let exhaustedSince: number | null = null;
         let offlineSince: number | null = null;
+        let stalled = false;
+        let changed = () => {};
+        const drop = (a: Attempt) => {
+            a.dropped = true;
+            a.controller.abort(new Error('no longer needed'));
+        };
 
-        while (true) {
-            throwIfAborted(signal, 'read');
-            // Check timeout
-            if (Date.now() - startTime > timeoutMs) {
-                throw new Error(`Blob not found: ${lastError || 'timeout'} (hash: ${hashStr.slice(0, 16)}...)`);
-            }
-
-            for (const location of this.p2p.blobLocations.get(hashStr) ?? []) {
-                // Re-check the global budget BEFORE each attempt, not just between `while`
-                // iterations — this is the actual fix to the hang: a stale location can no
-                // longer consume the whole loop.
-                if (Date.now() - startTime > timeoutMs) {
-                    throw new Error(`Blob not found: ${lastError || 'timeout'} (hash: ${hashStr.slice(0, 16)}...)`);
-                }
-                const url = location.parts[0];
-                if (!urlsAlreadyTried.has(url)) {
-                    urlsAlreadyTried.add(url);
-                    // One controller per attempt, driven by two timers: the headers timer is
-                    // cleared the instant `fetch` resolves, then the body timer is armed.
-                    throwIfAborted(signal, 'read');
-                    const controller = new AbortController();
-                    const unlink = linkAbort(signal, controller);
-                    let headersTimer: ReturnType<typeof setTimeout> | undefined;
-                    let bodyTimer: ReturnType<typeof setTimeout> | undefined;
-                    try {
-                        headersTimer = setTimeout(
-                            () => controller.abort(new Error(`headers timeout after ${headersTimeoutMs}ms`)),
-                            headersTimeoutMs
-                        );
-                        // `abortable` wraps the fetch as well as the body read: passing the
-                        // signal asks the runtime to abort the socket, but it does not
-                        // GUARANTEE this call returns — a non-cooperative fetch (or a runtime
-                        // with a partial AbortSignal implementation) would still park here.
-                        // Bounding both is the whole point; nothing below may depend on
-                        // someone else's cooperation.
-                        const res = await abortable(
-                            this.fetchLocation(url, controller.signal),
-                            controller.signal
-                        );
-                        clearTimeout(headersTimer);
-                        headersTimer = undefined;
-
-                        if (res.status === 404) {
-                            lastError = '404 not found';
-                            console.debug(`[S5] 404 from ${url}`);
-                            continue;
-                        }
-                        if (res.status >= 200 && res.status < 300) {
-                            bodyTimer = setTimeout(
-                                () => controller.abort(new Error(`body timeout after ${bodyTimeoutMs}ms`)),
-                                bodyTimeoutMs
-                            );
-                            // `abortable` makes the return OURS rather than depending on the
-                            // runtime aborting an in-flight body stream for us.
-                            const bytes = new Uint8Array(
-                                await abortable(res.arrayBuffer(), controller.signal)
-                            );
-                            const bytesHash = await this.crypto.hashBlake3(bytes);
-                            if (areArraysEqual(bytesHash, hash.subarray(1))) {
-                                debug.download('Download complete %O', {
-                                    url: url,
-                                    size: bytes.length,
-                                    verified: true,
-                                    hashMatch: 'blake3'
-                                });
-                                return bytes;
-                            }
-                        }
-                    } catch (e) {
-                        throwIfAborted(signal, 'read'); // the caller cancelled: stop, don't try the next location
-                        // Record it: the thrown message below is a consumer's only diagnostic,
-                        // and it must keep containing "not found" so the FS layer still types
-                        // this as a retryable S5DirectoryLoadError.
-                        lastError = (e as Error)?.message || String(e);
-                        console.debug('downloadBlobAsBytes', hash, e);
-                    } finally {
-                        clearTimeout(headersTimer);
-                        clearTimeout(bodyTimer);
-                        unlink();
+        /**
+         * Ask one address. Bounded by two timers: one until the answer begins, then one for the content.
+         * With the first the request is not dropped (beta.64): it is `late`, the next source is asked as
+         * well, and who has the whole content first wins. Only `cache: false` (pieces of large files) drops it.
+         * One that begins in time is taken, and late ones are ended, so that a large file is not loaded twice.
+         * One that begins late ends nobody: it may be slow all the way.
+         */
+        const ask = async (url: string): Promise<void> => {
+            const controller = new AbortController();
+            const unlink = linkAbort(signal, controller);
+            const attempt: Attempt = { state: 'asked', controller, late: again.has(url) };
+            attempts.set(url, attempt);
+            let bodyTimer: ReturnType<typeof setTimeout> | undefined;
+            const headersTimer = setTimeout(() => {
+                const late = `headers timeout after ${headersTimeoutMs}ms`;
+                if (!cache) return controller.abort(new Error(late));
+                lastError = late;
+                attempt.late = true;
+                changed();
+            }, headersTimeoutMs);
+            try {
+                // `abortable` wraps the fetch as well as the body read: passing the signal asks the
+                // runtime to abort the socket, but it does not GUARANTEE this call returns — a
+                // non-cooperative fetch (or a runtime with a partial AbortSignal implementation)
+                // would still park here. Nothing below may depend on someone else's cooperation.
+                const res = await abortable(this.fetchLocation(url, controller.signal), controller.signal);
+                clearTimeout(headersTimer);
+                if (controller.signal.aborted) throw controller.signal.reason; // another source began in the same moment
+                if (res.status === 404) {
+                    lastError = '404 not found';
+                    console.debug(`[S5] 404 from ${url}`);
+                } else if (res.status >= 200 && res.status < 300) {
+                    attempt.state = 'answering';
+                    if (!attempt.late) {
+                        for (const other of running((a) => a !== attempt)) drop(other);
+                        opts.onSending?.(true);
+                    }
+                    bodyTimer = setTimeout(
+                        () => controller.abort(new Error(`body timeout after ${bodyTimeoutMs}ms`)),
+                        bodyTimeoutMs
+                    );
+                    const bytes = new Uint8Array(await abortable(res.arrayBuffer(), controller.signal));
+                    if (areArraysEqual(await this.crypto.hashBlake3(bytes), digest)) {
+                        debug.download('Download complete %O', { url, size: bytes.length, verified: true, hashMatch: 'blake3' });
+                        attempt.bytes = bytes;
                     }
                 }
-            }
-
-            // "Still discovering" and "every known location has failed" are different states
-            // and deserve different waits. Re-read the map here rather than reusing the array
-            // the `for` iterated: a location may have arrived during the pass.
-            const known = this.p2p.blobLocations.get(hashStr) ?? [];
-            const allTried =
-                known.length > 0 && known.every((l) => urlsAlreadyTried.has(l.parts[0]));
-            if (allTried) {
-                if (exhaustedSince === null) {
-                    exhaustedSince = Date.now();
-                } else if (Date.now() - exhaustedSince > exhaustedGraceMs) {
-                    throw new Error(
-                        `Blob not found: all ${known.length} known location(s) failed ` +
-                        `(last: ${lastError || 'unknown'}) (hash: ${hashStr.slice(0, 16)}...)`
-                    );
+            } catch (e) {
+                // Record it: the thrown message below is a consumer's only diagnostic, and it must keep
+                // containing "not found" so the FS layer still types this as a retryable S5DirectoryLoadError.
+                if (!signal?.aborted && !attempt.dropped) {
+                    lastError = (e as Error)?.message || String(e);
+                    console.debug('downloadBlobAsBytes', hash, e);
                 }
-            } else {
-                // Zero known locations is NOT exhaustion — that is the discovery case, which
-                // keeps the full budget so a blob whose locations have not propagated yet is
-                // never abandoned early. An untried location appearing also resets the grace.
-                exhaustedSince = null;
-            }
-            // Nobody to ask, and no location known that is still to be tried.
-            if (this.p2p.isConnectedToNetwork === false && known.length === 0) {
-                offlineSince ??= Date.now();
-                if (Date.now() - offlineSince > offlineMs) {
-                    throw new Error(`Blob not found: ${lastError || 'timeout, no peer connected'} (hash: ${hashStr.slice(0, 16)}...)`);
+            } finally {
+                if (attempt.state === 'answering' && !attempt.bytes && !attempt.dropped) {
+                    for (const [u, a] of attempts) if (a.dropped) { attempts.delete(u); again.add(u); }
                 }
-            } else {
-                offlineSince = null;
+                if (attempt.state === 'answering' && !attempt.late) opts.onSending?.(false);
+                attempt.state = 'ended';
+                clearTimeout(headersTimer);
+                clearTimeout(bodyTimer);
+                unlink();
+                changed();
             }
+        };
 
-            await abortableSleep(10, signal, 'read');
+        try {
+            while (true) {
+                throwIfAborted(signal, 'read');
+                const won = [...attempts.values()].find((a) => a.bytes)?.bytes;
+                if (won) {
+                    if (cache) this.kept?.keep(digest, won);
+                    return won;
+                }
+                // One that is in its first seconds, or began in them, is waited for before another is asked.
+                if (running((a) => !a.late).length === 0) {
+                    const over = Date.now() - startTime > timeoutMs;
+                    const sending = running((a) => a.state === 'answering').length > 0;
+                    if (over && !sending) {
+                        throw new Error(`Blob not found: ${lastError || 'timeout'} ${named}`);
+                    }
+                    // Read the map each time: a location may have arrived meanwhile.
+                    const known = this.p2p.blobLocations.get(hashStr) ?? [];
+                    const open = over ? [] : known.filter((l) => !attempts.has(l.parts[0]));
+                    const next = open.find((l) => !again.has(l.parts[0])) ?? open[0]; // one never asked comes first
+                    if (next) {
+                        void ask(next.parts[0]);
+                    } else {
+                        // "Still discovering" and "every known location has failed" are different states and
+                        // deserve different waits. Zero known locations is NOT exhaustion: that is the
+                        // discovery case, which keeps the full budget, so a blob whose locations have not
+                        // propagated yet is never abandoned early.
+                        if (!stalled && (known.length > 0 || Date.now() - startTime > headersTimeoutMs)) {
+                            stalled = true;
+                            opts.onStalled?.();
+                        }
+                        // A late one has the whole budget, unless nobody else has the file; what is being
+                        // sent is never cut off: reported as missing, a folder might be "repaired" to an empty one.
+                        if (known.length > 0 && !sending && (running().length === 0 || opts.othersHaveNothing?.())) {
+                            exhaustedSince ??= Date.now();
+                            if (Date.now() - exhaustedSince > exhaustedGraceMs) {
+                                throw new Error(
+                                    `Blob not found: all ${known.length} known location(s) failed ` +
+                                    `(last: ${lastError || 'unknown'}) ${named}`
+                                );
+                            }
+                        } else {
+                            exhaustedSince = null;
+                        }
+                        // Nobody to ask, and no location known that is still to be tried.
+                        if (this.p2p.isConnectedToNetwork === false && known.length === 0) {
+                            offlineSince ??= Date.now();
+                            if (Date.now() - offlineSince > offlineMs) {
+                                throw new Error(`Blob not found: ${lastError || 'timeout, no peer connected'} ${named}`);
+                            }
+                        } else {
+                            offlineSince = null;
+                        }
+                    }
+                }
+                await Promise.race([abortableSleep(10, signal, 'read'), new Promise<void>((r) => { changed = r; })]);
+            }
+        } finally {
+            for (const a of running()) drop(a);
         }
     }
     registryGet(pk: Uint8Array, opts?: { requireAnswer?: boolean }): Promise<RegistryEntry | undefined> {

@@ -28,6 +28,7 @@ export interface P2PStub {
   sent: Uint8Array[];
   ask(m: Uint8Array): number;
   publish(key: string, m: Uint8Array): void;
+  expected(): string[];
   answered(): Promise<boolean>;
   comeback(): Promise<boolean>;
   makeSure(): Promise<void>;
@@ -42,7 +43,7 @@ export function makeP2PStub(connectedPeers = 1): P2PStub {
   }
   const ask = (m: Uint8Array) => { for (const p of peers.values()) if (p.isConnected) p.send(m); return [...peers.values()].filter((p) => p.isConnected).length; };
   const there = async () => [...peers.values()].some((p) => p.isConnected);
-  return { crypto, peers, sent, ask, publish: (_key, m) => void ask(m), answered: there, comeback: there, makeSure: async () => {} };
+  return { crypto, peers, sent, ask, publish: (_key, m) => void ask(m), expected: () => [...peers.keys()], answered: there, comeback: there, makeSure: async () => {} };
 }
 
 export interface RegistryTab {

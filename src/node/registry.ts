@@ -20,6 +20,8 @@ interface CachedEntry {
 // Cache TTL: 60 seconds - entries are considered fresh within this window
 const CACHE_TTL_MS = 60000;
 
+const REVISION_TOO_LOW = 'Revision number too low';
+
 /** Longest first-access wait for a P2P answer when there is no local entry. */
 const FIRST_ACCESS_WAIT_MS = 2500;
 
@@ -50,6 +52,42 @@ export class S5RegistryService {
         this.p2p = p2p;
         this.db = registryDB;
         debug.registry(' S5RegistryService initialized (beta.36 with in-memory cache)');
+    }
+
+    /** Reads that wait for peers' answers: key, and for each read the peers (addresses) that have not answered yet. */
+    private readonly waitingFor = new Map<string, Set<{ peers: Set<string>; done: () => void }>>();
+
+    /**
+     * Notes which peers may have news about `key`, before they are asked. The result waits until each of them has
+     * sent its entry, `ms` at most: a peer without an entry says nothing. A peer that is still connecting counts: it is
+     * asked as soon as it is there, and a save built on an older entry than its own would be lost. Call `end` in any case.
+     */
+    private expectAnswers(key: string): { within(ms: number): Promise<unknown>; end(): void } {
+        let done = () => {};
+        const all = new Promise<void>((r) => { done = r; });
+        const wait = { peers: new Set(this.p2p.expected()), done };
+        const waits = this.waitingFor.get(key) ?? new Set();
+        waits.add(wait);
+        this.waitingFor.set(key, waits);
+        return {
+            within: (ms) => Promise.race([all, this.delay(ms)]),
+            end: () => {
+                waits.delete(wait);
+                if (waits.size === 0 && this.waitingFor.get(key) === waits) this.waitingFor.delete(key);
+            },
+        };
+    }
+
+    /** An entry as a peer has sent it. Its answer counts once the entry was checked and handled, also if it is not news. */
+    async putFromPeer(entry: RegistryEntry, peer: string): Promise<void> {
+        try {
+            await this.put(entry);
+        } catch (e) {
+            if ((e as Error)?.message !== REVISION_TOO_LOW) return;
+        }
+        for (const wait of this.waitingFor.get(base64UrlNoPaddingEncode(entry.pk)) ?? []) {
+            if (wait.peers.delete(peer) && wait.peers.size === 0) wait.done();
+        }
     }
 
     /**
@@ -123,7 +161,7 @@ export class S5RegistryService {
         const cachedEntry = this.getFromCache(key);
         if (cachedEntry && cachedEntry.revision >= entry.revision) {
             debug.registry(` put() REJECTED by cache - revision too low (cached=${cachedEntry.revision})`);
-            throw new Error('Revision number too low');
+            throw new Error(REVISION_TOO_LOW);
         }
 
         // The authoritative check and the write are ONE step. The registry DB is shared by
@@ -132,7 +170,7 @@ export class S5RegistryService {
         const stored = await this.putIfNewer(entry);
         if (!stored) {
             debug.registry(` put() REJECTED by store - revision too low`);
-            throw new Error('Revision number too low');
+            throw new Error(REVISION_TOO_LOW);
         }
 
         // Announce only what the store accepted: a refused put must never reach listeners.
@@ -159,7 +197,8 @@ export class S5RegistryService {
     }
 
     /** This peer may have news about any key, also about those just written here (the store has these too). Listeners are asked for at once. */
-    connectionOpened(): void {
+    connectionOpened(peer: string): void {
+        for (const waits of this.waitingFor.values()) for (const wait of waits) wait.peers.add(peer);
         this.subs.clear();
         this.recentWrites.clear();
         for (const [key, stream] of this.streams) {
@@ -234,40 +273,45 @@ export class S5RegistryService {
         } else {
             // First access - send P2P request and wait
             debug.registry(` get() first access, sending P2P request...`);
-            const reached = this.sendRegistryRequest(pk);
-            // Only a key some peer was actually asked about counts as subscribed: the
-            // subscribed path trusts the DB without asking again, which is wrong for a key
-            // no peer has ever been asked about (first read while offline).
-            if (reached > 0) this.subs.add(key);
+            const answers = this.expectAnswers(key);
+            try {
+                const reached = this.sendRegistryRequest(pk);
+                // Only a key some peer was actually asked about counts as subscribed: the
+                // subscribed path trusts the DB without asking again, which is wrong for a key
+                // no peer has ever been asked about (first read while offline).
+                if (reached > 0) this.subs.add(key);
 
-            if (!this.streams.has(key)) {
-                this.streams.set(key, new Subject<RegistryEntry>());
-            }
-
-            if (reached === 0 && opts?.requireAnswer) {
-                // No peer can answer: return a local entry now, or fail fast.
-                return this.answerOrUnavailable(await this.getFromDB(pk), reached, pk, opts);
-            }
-
-            if ((await this.getFromDB(pk)) === undefined) {
-                // No local entry, wait for P2P response
-                debug.registry(` get() no local entry, waiting for P2P...`);
-                // Bounded by the CLOCK as well as the tick count: in a background browser tab
-                // timers are clamped to ~1 s, and 500 ticks became ~500 s on the init path.
-                const deadline = Date.now() + FIRST_ACCESS_WAIT_MS;
-                for (let i = 0; i < 500 && Date.now() < deadline; i++) {
-                    await this.delay(5);
-                    if (await this.getFromDB(pk)) break;
+                if (!this.streams.has(key)) {
+                    this.streams.set(key, new Subject<RegistryEntry>());
                 }
-            } else {
-                // Have local entry, wait briefly for potentially newer P2P entries
-                debug.registry(` get() have local entry, waiting 250ms for P2P updates...`);
-                await this.delay(250);
-            }
 
-            const finalEntry = await this.getFromDB(pk);
-            debug.registry(` get() returning final entry, revision=${finalEntry?.revision ?? 'none'}`);
-            return this.answerOrUnavailable(finalEntry, reached, pk, opts);
+                if (reached === 0 && opts?.requireAnswer) {
+                    // No peer can answer: return a local entry now, or fail fast.
+                    return this.answerOrUnavailable(await this.getFromDB(pk), reached, pk, opts);
+                }
+
+                if ((await this.getFromDB(pk)) === undefined) {
+                    // No local entry, wait for P2P response
+                    debug.registry(` get() no local entry, waiting for P2P...`);
+                    // Bounded by the CLOCK as well as the tick count: in a background browser tab
+                    // timers are clamped to ~1 s, and 500 ticks became ~500 s on the init path.
+                    const deadline = Date.now() + FIRST_ACCESS_WAIT_MS;
+                    for (let i = 0; i < 500 && Date.now() < deadline; i++) {
+                        await this.delay(5);
+                        if (await this.getFromDB(pk)) break;
+                    }
+                } else {
+                    // Have local entry, wait briefly for potentially newer P2P entries
+                    debug.registry(` get() have local entry, waiting for every peer's answer, 250ms at most...`);
+                    await answers.within(250);
+                }
+
+                const finalEntry = await this.getFromDB(pk);
+                debug.registry(` get() returning final entry, revision=${finalEntry?.revision ?? 'none'}`);
+                return this.answerOrUnavailable(finalEntry, reached, pk, opts);
+            } finally {
+                answers.end();
+            }
         }
     }
 

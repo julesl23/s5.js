@@ -67,6 +67,8 @@ interface Address {
     failed: number;
     /** The handshake succeeded at least once. */
     answered: boolean;
+    /** It has failed while another peer was connected, so the network was there, and has never answered: nobody is there. */
+    absent?: boolean;
     /** It has handled everything published up to this number. */
     confirmed: number;
     timer?: ReturnType<typeof setTimeout>;
@@ -170,6 +172,8 @@ export class P2P {
         }
         const r = this.retryOf(peer.uri);
         if (peer.connectedAt && Date.now() - peer.connectedAt >= this.timing.stableMs) r.failed = 0;
+        // While no peer is connected a failure says nothing: the device may just not be online yet.
+        if (!r.answered && this.isConnectedToNetwork) r.absent = true;
         const longest = r.answered ? this.timing.maxRetryMs : this.timing.maxRetryNeverMs;
         const pause = Math.min(longest, this.timing.retryMs * 2 ** Math.min(r.failed++, 20));
         clearTimeout(r.timer);
@@ -194,12 +198,24 @@ export class P2P {
         if (this.closed || this.peers.get(peer.uri) !== peer) return peer.end();
         const r = this.retryOf(peer.uri);
         r.answered = true;
+        r.absent = false;
         for (const { message, n } of this.unconfirmed.values()) if (n > r.confirmed) peer.send(message);
         const now = Date.now();
         for (const q of this.questions) if (now - q.at < this.timing.askAgainMs) peer.send(q.message);
         void this.confirmPublished(peer);
         this.notifyConnectionChange();
-        this.registry?.connectionOpened();
+        this.registry?.connectionOpened(peer.uri);
+    }
+
+    /**
+     * The peers news could come from within a moment: those connected, and those that may be soon, because they
+     * were there before or because nothing shows yet that nobody is there.
+     */
+    expected(): string[] {
+        return [...this.peers.values()].filter(({ isConnected, uri }) => {
+            const r = this.retries.get(uri);
+            return isConnected || !r?.absent;
+        }).map((p) => p.uri);
     }
 
     /** Ask every connected peer; returns how many were asked (0 = nobody could answer). */
@@ -295,6 +311,7 @@ export class P2P {
 
     /** Check what is connected and open now what is waiting. */
     private readonly networkChanged = (): void => {
+        for (const r of this.retries.values()) r.absent = false; // it may be reachable from here
         for (const peer of [...this.peers.values()]) {
             // Also if another check is under way: its answer may be from before the change.
             if (peer.isConnected) void peer.greet();
@@ -448,6 +465,7 @@ export class P2P {
         for (const r of this.retries.values()) {
             clearTimeout(r.timer);
             r.timer = undefined;
+            r.absent = false;
         }
 
         // Reconnect to all initial peers
@@ -647,9 +665,7 @@ class WebSocketPeer {
 
         } else if (data[0] === RECORD_TYPE_REGISTRY_ENTRY) {
             const entry = deserializeRegistryEntry(data);
-            try {
-                await this.p2p.registry.put(entry);
-            } catch (_) { }
+            await this.p2p.registry.putFromPeer(entry, this.uri);
         } else if (data[0] === protocolMethodSignedMessage) {
             const msg = unpackFromPeer(prefixed(0x94, data));
             const nodePublicKey: Uint8Array = msg[1];

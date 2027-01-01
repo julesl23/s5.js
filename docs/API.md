@@ -179,7 +179,8 @@ Removes the user's keys and the portals' login tokens from this device and close
 seed phrase is needed again. Nothing on the network or at a portal is deleted. **Other tabs that are open stay signed in** until they are closed or reloaded.
 Until `signOut()` is called, the keys and tokens are in the browser's storage, unencrypted: every script on your page can read them.
 
-Also removed is what the device remembered of the network (which folders the user opened), the progress of unfinished uploads and accounts not
+Also removed is what the device remembered of the network (which folders the user opened, and since beta.64 the small files kept there, see
+[Small files are kept](#small-files-are-kept-beta64)), the progress of unfinished uploads and accounts not
 saved yet. A save that has not reached the network is lost, so call it when your app's saves are done. The instance is finished afterwards: make
 a new one to sign in again. A `KeyValueStore` of your own needs `clear` or `delete`; with neither, the call
 rejects and the keys are still on the device.
@@ -1534,13 +1535,14 @@ Every portal request is load-aware. A busy portal (`429`/`503`, or two network f
 overloaded portal's `503` usually arrives as a CORS-masked network error) is **not retried in the same call** and enters
 a **cool-down** (its `Retry-After`, else 2 s doubling to 60 s, reset by a success; uploads refused together count once) during which no request is sent to
 it for that operation (a `429` blocks the whole host). Transient failures are retried once after a jittered back-off;
-rejected requests (other 4xx) are not retried. Tune with `S5.create({ portalRetry })`.
+rejected requests (other 4xx) are not retried. Uploads that run at the same time and fail together count as one failure, and each is tried
+again (beta.64). Tune with `S5.create({ portalRetry })`.
 
 Typed errors (all have `code`, `retryable`, a guard, and messages without "not found" / "does not exist"):
 
 | Error | `code` | When |
 | --- | --- | --- |
-| `S5PortalError` | `S5_PORTAL_ERROR` | an upload / login / register failed: `reason` `busy` \| `transient` \| `rejected` \| `integrity`, `status`, `portal`, `retryAfterMs`, `attempts`, `responseText` (data, never in the message). Upload messages start `Failed to upload blob`; login/register messages start `HTTP <status>:`. |
+| `S5PortalError` | `S5_PORTAL_ERROR` | an upload / login / register failed: `reason` `busy` \| `transient` \| `rejected` \| `integrity`, `status`, `portal`, `retryAfterMs`, `attempts` (since beta.64 with the network error's code in `cause`, e.g. `ECONNRESET`, where an upload got no HTTP answer), `responseText` (data, never in the message). Upload messages start `Failed to upload blob`; login/register messages start `HTTP <status>:`. |
 | `S5BlobUnavailableError` | `S5_BLOB_UNAVAILABLE` | no source delivered a blob (retryable; `attempts`, `retryAfterMs`, `cid`, `cached`) |
 | `S5BlobNotFoundError` | `S5_BLOB_NOT_FOUND` | every portal asked answered its authoritative "not stored here" (`404` + `X-S5-Blob-Status: not-found`) — not retryable; per portal and not cached by it (the blob appears if uploaded later) |
 | `S5StorageServicesUnavailableError` | `S5_STORAGE_SERVICES_UNAVAILABLE` | the portal-account record cannot be read; account writes are refused |
@@ -1553,6 +1555,24 @@ Through FS5, blob failures surface as `S5DirectoryLoadError` with `reason: 'blob
 **Missed blobs are remembered** per hash (in memory): 120 s when every portal said "not stored", 30 s otherwise, until the
 cool-down ends when the portal was busy — a repeated read sends no request (`S5.create({ blobMissCache })` to tune).
 Your own upload of the hash clears it.
+
+#### Slow sources (beta.64)
+
+S5.js asks the addresses that peers name for a file, and the portals. If an address has not begun to answer after 3 seconds, the request goes on, and the
+next source is asked as well; when there is no other address, that is the portal. A late address is used if its content is complete before the portal begins to
+answer; once a source that answers in time has begun, the late ones are ended; if it fails, they are asked again. The portal is also asked if no address is known after 3 seconds. A file that nobody delivers can therefore take longer to fail: 10 seconds with an
+address that never answers and a busy portal, where it was 4 seconds before, and a few seconds more if a source begins and breaks off. Pieces of [large files](#large-encrypted-files-beta59) are read as before.
+
+#### Small files are kept (beta.64)
+
+A file's content never changes under its hash, so S5.js keeps what it has downloaded and does not ask for it again: in memory up to 256 KB each and 16 MB in
+all, and in the browser's storage up to 32 KB each, in 4,096 places (at most 128 MB, in practice a few MB). That applies to every small file and folder that is
+read through S5.js. Whether a path points to a newer file is still asked each time.
+
+- They are kept as they were stored: what you encrypted stays encrypted, and what was stored readable is readable on the device too. `await s5.signOut()` removes them; another tab that is still
+  signed in can write new ones.
+- A file that was deleted at the portal can still be there on a device that has read it.
+- `downloadBlobAsBytes(hash, { bypassCache: true })` asks the network; `cache: false` keeps nothing either.
 
 #### The portal-account record and degraded mode
 

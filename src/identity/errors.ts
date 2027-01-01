@@ -17,6 +17,21 @@ export interface PortalAttempt {
   outcome: "busy" | "transient" | "rejected" | "integrity" | "not-found" | "timeout" | "error";
   /** `true` when the portal was not contacted because it was cooling down. */
   skipped?: boolean;
+  /** For an upload that got no HTTP answer: the code of the network error (e.g. `ECONNRESET`), or else its text. */
+  cause?: string;
+}
+
+/** The code of a network error, or else its text, for `PortalAttempt.cause`. Never throws. */
+export function networkErrorCause(e: unknown): string | undefined {
+  // Node's fetch throws "fetch failed" and keeps the reason in `cause`.
+  let text: string | undefined;
+  for (let at = e, depth = 0; at !== null && typeof at === "object" && depth < 4; depth++) {
+    const { code, message, cause } = at as { code?: unknown; message?: unknown; cause?: unknown };
+    if (typeof code === "string" && code !== "") return code.slice(0, 200);
+    if (typeof message === "string" && message !== "") text = message;
+    at = cause;
+  }
+  return text?.slice(0, 200);
 }
 
 export type PortalOperation = "upload" | "download" | "login" | "register";

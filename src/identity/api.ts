@@ -24,6 +24,9 @@ const PORTAL_BODY_TIMEOUT_MS = 120000;
 const PORTAL_UPLOAD_TIMEOUT_MS = 120000;
 /** How long a download waits for a peer while none is connected, before it asks the portals. */
 const PEERLESS_WAIT_MS = 2000;
+/** How long an address is searched for in all, and at least, after a portal had begun to send a file and broke off. */
+const PEERS_MS = 10000;
+const PEERS_AGAIN_MS = 4000;
 
 /**
  * Multihash byte in the blob ID sent to a portal's `/s5/blob/<id>` (`5b 82 <mh> <digest> <size>`).
@@ -42,6 +45,15 @@ export interface BlobMissCacheOptions {
     unavailableTtlMs?: number;
     /** LRU bound (default 1000 digests). */
     maxEntries?: number;
+}
+
+/** What asking the portals for one file has come to. `stopped`: ended by us, a peer was faster. */
+interface PortalDownloads {
+    attempts: PortalAttempt[];
+    notFound: boolean;
+    bytes?: Uint8Array;
+    stopped?: boolean;
+    busyRetryAfterMs?: number;
 }
 
 interface BlobMiss {
@@ -70,6 +82,8 @@ import {
     isS5StorageServicesUnavailableError,
     isS5HiddenDataUnavailableError,
     isS5PortalError,
+    isS5AbortError,
+    networkErrorCause,
 } from "./errors.js";
 import { isS5RegistryUnavailableError } from "../node/errors.js";
 import { decryptMutableBytes, encryptMutableBytes } from "../encryption/mutable.js";
@@ -89,6 +103,7 @@ import {
     recordPortalBusy,
     recordPortalSuccess,
     recordPortalTransient,
+    recordPortalUploadFailure,
     resolvePortalRetry,
 } from "./portal-policy.js";
 
@@ -1037,7 +1052,10 @@ export class S5APIWithIdentity implements S5APIInterface {
                     return expectedBlobIdentifier;
                 }
 
-                attempts.push({ portal: host, status: outcome.status, outcome: outcome.kind === 'timeout' ? 'timeout' : outcome.kind });
+                attempts.push({
+                    portal: host, status: outcome.status, outcome: outcome.kind,
+                    ...(outcome.cause !== undefined ? { cause: outcome.cause } : {}),
+                });
                 if (outcome.status !== undefined) lastStatus = outcome.status;
                 debug.upload(' Portal: Upload attempt failed', { portal: host, attempt, kind: outcome.kind, status: outcome.status });
 
@@ -1052,7 +1070,7 @@ export class S5APIWithIdentity implements S5APIInterface {
                         noteBusy(recordPortalBusy(host, 'upload', outcome.status, outcome.retryAfterMs, this.portalRetry, began), outcome.status);
                         break;
                     }
-                    const cooldown = recordPortalTransient(host, 'upload', this.portalRetry, began);
+                    const cooldown = recordPortalUploadFailure(host, began, this.portalRetry);
                     if (cooldown !== undefined) {
                         // Second transient failure in a row: treat the portal as busy.
                         noteBusy(cooldown, outcome.status);
@@ -1061,7 +1079,11 @@ export class S5APIWithIdentity implements S5APIInterface {
                     if (attempt < maxAttempts) {
                         const wait = Math.max(backoffDelay(attempt, this.portalRetry), outcome.retryAfterMs ?? 0);
                         await abortableSleep(wait, signal, 'write');
-                        continue;
+                        // Another upload has found out meanwhile that the portal is in trouble.
+                        const cooling = portalCooldownRemaining(host, 'upload');
+                        if (cooling === 0) continue;
+                        noteBusy(cooling);
+                        break;
                     }
                     transientRetryAfterMs = outcome.retryAfterMs;
                     break;
@@ -1103,7 +1125,7 @@ export class S5APIWithIdentity implements S5APIInterface {
     ): Promise<
         | { kind: 'ok' }
         | { kind: 'aborted' }
-        | { kind: 'busy' | 'transient' | 'rejected' | 'integrity' | 'timeout'; status?: number; retryAfterMs?: number }
+        | { kind: 'busy' | 'transient' | 'rejected' | 'integrity' | 'timeout'; status?: number; retryAfterMs?: number; cause?: string }
     > {
         // Get environment-appropriate HTTP client
         const { fetch, FormData } = await this.getHttpClient();
@@ -1122,9 +1144,10 @@ export class S5APIWithIdentity implements S5APIInterface {
             timeoutMs
         );
         const unlink = linkAbort(signal, controller);
-        const failed = (status?: number) =>
+        const failed = (e: unknown, status?: number) =>
             signal?.aborted ? { kind: 'aborted' as const }
-                : { kind: controller.signal.aborted ? 'timeout' as const : 'transient' as const, status };
+                : controller.signal.aborted ? { kind: 'timeout' as const, status }
+                    : { kind: 'transient' as const, status, cause: networkErrorCause(e) };
         try {
             let res: any;
             try {
@@ -1138,7 +1161,7 @@ export class S5APIWithIdentity implements S5APIInterface {
                     controller.signal
                 );
             } catch (e) {
-                return failed();
+                return failed(e);
             }
             if (!res.ok) {
                 const retryAfterMs = parseRetryAfter(res.headers?.get?.('retry-after'));
@@ -1152,7 +1175,7 @@ export class S5APIWithIdentity implements S5APIInterface {
             try {
                 responseData = await abortable(res.json(), controller.signal);
             } catch (e) {
-                return failed(res.status);
+                return failed(e, res.status);
             }
             let bid: BlobIdentifier;
             try {
@@ -1242,77 +1265,86 @@ export class S5APIWithIdentity implements S5APIInterface {
             }
             const miss = this.blobMisses.get(key);
             if (miss && miss.until > Date.now()) {
+                const kept = await this.node.kept?.find(digest); // another instance may have got it since
+                if (kept) return kept;
                 throw this.blobMissError(miss, true);
             }
             if (miss) this.blobMisses.delete(key);
         }
 
-        const attempts: PortalAttempt[] = [];
-        try {
-            // A copy: the node rewrites the multihash byte in place.
-            const bytes = await this.node.downloadBlobAsBytes(
-                new Uint8Array([MULTIHASH_BLAKE3, ...digest]),
-                { signal, bodyTimeoutMs: opts?.timeoutMs, headersTimeoutMs: opts?.headersTimeoutMs, offlineMs: PEERLESS_WAIT_MS },
-            );
-            this.blobMisses.delete(key);
-            return bytes;
-        } catch (p2pError) {
-            // An abandoned read is "unavailable" for the caller — never a remembered miss.
-            throwIfAborted(signal, 'read');
-            const msg = ((p2pError as Error)?.message || String(p2pError)).toLowerCase();
-            attempts.push({ portal: 'p2p', outcome: msg.includes('timeout') ? 'timeout' : 'error' });
-            debug.download(' P2P failed, trying portal fallback', { hash: key.slice(0, 16) + '...', error: msg.slice(0, 60) });
-        }
-
-        let busyRetryAfterMs: number | undefined;
-        const noteBusy = (ms: number) => {
-            busyRetryAfterMs = busyRetryAfterMs === undefined ? ms : Math.min(busyRetryAfterMs, ms);
+        // Peers first. When they have no address left to ask, or only late ones, the portals are asked as well
+        // (beta.64), and a late address wins if its content is complete before a portal begins to answer. When
+        // a portal begins, the addresses are given up, so that a large file is not loaded twice, unless one
+        // that began in time is sending; if the portal then fails, they are asked anew.
+        let peerStop: AbortController | undefined, unlink = () => {};
+        const portalStop = new AbortController();
+        let peerError: unknown;
+        let result: PortalDownloads | undefined;
+        const done = (bytes: Uint8Array) => { this.blobMisses.delete(key); return bytes; };
+        const started = Date.now();
+        let sending = false;
+        const askPeers = async (onStalled?: () => void, timeoutMs?: number): Promise<Uint8Array | undefined> => {
+            const stop = (peerStop = new AbortController());
+            unlink();
+            unlink = linkAbort(signal, stop);
+            try {
+                return await this.node.downloadBlobAsBytes(
+                    // A copy: the node rewrites the multihash byte in place.
+                    new Uint8Array([MULTIHASH_BLAKE3, ...digest]),
+                    {
+                        signal: stop.signal, bodyTimeoutMs: opts?.timeoutMs, headersTimeoutMs: opts?.headersTimeoutMs, offlineMs: PEERLESS_WAIT_MS,
+                        bypassCache: opts?.bypassCache, cache: keep, timeoutMs, onStalled, onSending: (now) => { sending = now; }, othersHaveNothing: () => result?.notFound === true,
+                    },
+                );
+            } catch (e) {
+                peerError = e;
+                return undefined;
+            }
         };
-
-        for (const portal of this.downloadPortals()) {
-            const host = portal.host;
-            const cooling = portalCooldownRemaining(host, 'download');
-            if (cooling > 0) {
-                attempts.push({ portal: host, outcome: 'busy', skipped: true });
-                noteBusy(cooling);
-                continue;
-            }
+        try {
+            let stalled = () => {};
+            const needPortals = new Promise<undefined>((r) => { stalled = () => r(undefined); });
+            const peers = askPeers(keep ? stalled : undefined);
+            const early = await Promise.race([peers, needPortals]);
+            if (early) return done(early);
             throwIfAborted(signal, 'read');
-            const began = portalRequestBegins();
-            const r = await this.portalDownloadOnce(portal, cid, digest, signal, opts?.timeoutMs);
-            if (r.kind === 'aborted') {
-                recordPortalAbort(host, 'download', began, this.portalRetry); // K14
-                throw new S5AbortError('read', signal?.reason);
-            }
-            if (r.kind === 'ok') {
-                recordPortalSuccess(host, 'download', began);
-                if (keep) this.setBlobInCache(key, r.bytes);
-                this.blobMisses.delete(key);
-                debug.download(' Portal fallback SUCCESS', { portal: host, size: r.bytes.length, verified: true });
-                return r.bytes;
-            }
-            attempts.push({
-                portal: host,
-                status: r.status,
-                outcome: r.kind === 'not-found' ? 'not-found'
-                    : r.kind === 'busy' ? 'busy'
-                    : r.kind === 'timeout' ? 'timeout'
-                    : r.kind === 'integrity' ? 'integrity'
-                    : r.kind === 'transient' ? 'transient' : 'error',
-            });
-            if (r.kind === 'busy') {
-                noteBusy(recordPortalBusy(host, 'download', r.status, r.retryAfterMs, this.portalRetry, began));
-            } else if (r.kind === 'timeout' || r.kind === 'transient') {
-                // The portal keeps working on an abandoned lookup: back off from it, never re-send at once.
-                const cooldown = recordPortalTransient(host, 'download', this.portalRetry, began);
-                if (cooldown !== undefined) noteBusy(cooldown);
-            } else if (r.kind === 'not-found') {
-                recordPortalSuccess(host, 'download', began); // it answered promptly and definitively
-            }
-        }
 
-        const portalAttempts = attempts.filter(a => a.portal !== 'p2p');
-        const notFound = portalAttempts.length > 0 && portalAttempts.every(a => !a.skipped && a.outcome === 'not-found');
+            let givenUp = false;
+            const portals = this.askPortals(cid, digest, signal, portalStop.signal, opts?.timeoutMs, () => {
+                if (sending) return;
+                givenUp = true;
+                peerStop?.abort();
+            });
+            const faster = await Promise.race([peers, portals.then(() => undefined)]);
+            if (faster) return done(faster);
+            result = await portals;
+            if (result.bytes) {
+                if (keep) {
+                    this.setBlobInCache(key, result.bytes);
+                    this.node.kept?.keep(digest, result.bytes);
+                }
+                return done(result.bytes);
+            }
+            // No portal has delivered it. A late address, or one that is named only now, still may.
+            let late = await peers;
+            throwIfAborted(signal, 'read');
+            if (!late && givenUp && keep) late = await askPeers(undefined, Math.max(PEERS_AGAIN_MS, PEERS_MS - (Date.now() - started)));
+            if (late) return done(late);
+            throwIfAborted(signal, 'read');
+        } finally {
+            unlink();
+            peerStop?.abort();
+            portalStop.abort();
+        }
+        const msg = ((peerError as Error | undefined)?.message ?? 'timeout').toLowerCase();
+        const attempts: PortalAttempt[] = [
+            { portal: 'p2p', outcome: msg.includes('timeout') || isS5AbortError(peerError) ? 'timeout' : 'error' },
+            ...result.attempts,
+        ];
+        const busyRetryAfterMs = result.busyRetryAfterMs;
+
+        const portalAttempts = result.attempts;
+        const notFound = result.notFound;
         const allBusy = portalAttempts.length > 0 && portalAttempts.every(a => a.outcome === 'busy');
         // Every portal busy: nothing can help before its cool-down ends, so remember the miss that
         // long. Authoritative "not stored": the longer TTL. Any other mix: the short TTL, or the
@@ -1326,6 +1358,69 @@ export class S5APIWithIdentity implements S5APIInterface {
         const miss: BlobMiss = { until: Date.now() + ttl, notFound, cid, attempts };
         if (keep) this.rememberBlobMiss(key, miss);
         throw this.blobMissError(miss, false);
+    }
+
+    /**
+     * Ask the portals, one after the other. `stop` ends that because the file is being delivered by a peer:
+     * it is no failure of the portal, and nothing is recorded. `onAnswer`: a portal begins to send it.
+     */
+    private async askPortals(
+        cid: string, digest: Uint8Array, signal: AbortSignal | undefined, stop: AbortSignal, timeoutMs: number | undefined, onAnswer: () => void,
+    ): Promise<PortalDownloads> {
+        const attempts: PortalAttempt[] = [];
+        let busyRetryAfterMs: number | undefined;
+        const noteBusy = (ms: number) => {
+            busyRetryAfterMs = busyRetryAfterMs === undefined ? ms : Math.min(busyRetryAfterMs, ms);
+        };
+        const either = new AbortController();
+        const unlink = [linkAbort(signal, either), linkAbort(stop, either)];
+        try {
+            for (const portal of this.downloadPortals()) {
+                const host = portal.host;
+                const cooling = portalCooldownRemaining(host, 'download');
+                if (cooling > 0) {
+                    attempts.push({ portal: host, outcome: 'busy', skipped: true });
+                    noteBusy(cooling);
+                    continue;
+                }
+                throwIfAborted(signal, 'read');
+                if (stop.aborted) return { attempts, notFound: false, stopped: true };
+                const began = portalRequestBegins();
+                const r = await this.portalDownloadOnce(portal, cid, digest, either.signal, timeoutMs, onAnswer);
+                if (r.kind === 'aborted') {
+                    if (!signal?.aborted) return { attempts, notFound: false, stopped: true };
+                    recordPortalAbort(host, 'download', began, this.portalRetry); // K14
+                    throw new S5AbortError('read', signal.reason);
+                }
+                if (r.kind === 'ok') {
+                    recordPortalSuccess(host, 'download', began);
+                    debug.download(' Portal fallback SUCCESS', { portal: host, size: r.bytes.length, verified: true });
+                    return { attempts, notFound: false, bytes: r.bytes };
+                }
+                attempts.push({
+                    portal: host,
+                    status: r.status,
+                    outcome: r.kind === 'not-found' ? 'not-found'
+                        : r.kind === 'busy' ? 'busy'
+                        : r.kind === 'timeout' ? 'timeout'
+                        : r.kind === 'integrity' ? 'integrity'
+                        : r.kind === 'transient' ? 'transient' : 'error',
+                });
+                if (r.kind === 'busy') {
+                    noteBusy(recordPortalBusy(host, 'download', r.status, r.retryAfterMs, this.portalRetry, began));
+                } else if (r.kind === 'timeout' || r.kind === 'transient') {
+                    // The portal keeps working on an abandoned lookup: back off from it, never re-send at once.
+                    const cooldown = recordPortalTransient(host, 'download', this.portalRetry, began);
+                    if (cooldown !== undefined) noteBusy(cooldown);
+                } else if (r.kind === 'not-found') {
+                    recordPortalSuccess(host, 'download', began); // it answered promptly and definitively
+                }
+            }
+        } finally {
+            for (const u of unlink) u();
+        }
+        const notFound = attempts.length > 0 && attempts.every(a => !a.skipped && a.outcome === 'not-found');
+        return { attempts, notFound, busyRetryAfterMs };
     }
 
     /** Logged-in portals first, then hinted ones (unauthenticated reads), one per host. */
@@ -1372,6 +1467,7 @@ export class S5APIWithIdentity implements S5APIInterface {
         digest: Uint8Array,
         signal?: AbortSignal,
         bodyTimeoutMs: number = PORTAL_BODY_TIMEOUT_MS,
+        onAnswer?: () => void,
     ): Promise<
         | { kind: 'ok'; bytes: Uint8Array }
         | { kind: 'aborted' }
@@ -1399,6 +1495,8 @@ export class S5APIWithIdentity implements S5APIInterface {
             clearTimeout(headersTimer);
             headersTimer = undefined;
             if (res.ok) {
+                if (controller.signal.aborted) return { kind: 'aborted' }; // a peer was faster in the same moment
+                onAnswer?.();
                 bodyTimer = setTimeout(
                     () => controller.abort(new Error(`portal body timeout after ${bodyTimeoutMs}ms`)),
                     bodyTimeoutMs

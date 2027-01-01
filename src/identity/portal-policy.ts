@@ -15,6 +15,7 @@
  *    by a success.
  *  - Cool-downs are scoped by (host, operation) — a slow missing-blob lookup on the download path
  *    must not block uploads — except 429, which is host-wide.
+ *  - Uploads that fail at the same time count as one failure (beta.64), see `recordPortalUploadFailure`.
  *  - Requests that run at the same time (beta.59): a success does not end a cool-down that began after its
  *    request was sent; requests cancelled together count as one failure, and requests refused together as one
  *    busy outcome (not 2, 4, 8 s for one moment of trouble).
@@ -80,6 +81,8 @@ interface CooldownState {
   busyAt: number;
   raisedAt: number;
   abortCountedAt: number;
+  /** The same for an upload that failed. */
+  failureCountedAt: number;
 }
 
 /**
@@ -103,7 +106,7 @@ function keyOf(host: string, op: PortalOperation | typeof HOST_WIDE): string {
 function stateOf(key: string): CooldownState {
   let s = states.get(key);
   if (!s) {
-    s = { until: 0, level: 0, transientStreak: 0, busyAt: 0, raisedAt: 0, abortCountedAt: 0 };
+    s = { until: 0, level: 0, transientStreak: 0, busyAt: 0, raisedAt: 0, abortCountedAt: 0, failureCountedAt: 0 };
     states.set(key, s);
   }
   return s;
@@ -157,6 +160,21 @@ export function recordPortalTransient(
   s.transientStreak += 1;
   if (s.transientStreak >= 2) return recordPortalBusy(host, op, undefined, undefined, options, began);
   return undefined;
+}
+
+/**
+ * Record an upload that failed without a proper answer. Uploads that run at the same time and fail together
+ * are one failure (beta.64): a connection that drops takes all of them with it, and each is to be tried again.
+ * A failure counts only if its request was sent after the last one that counted. While a cool-down runs, its
+ * remaining time is returned in any case: nothing may be sent again then.
+ */
+export function recordPortalUploadFailure(host: string, began: number, options?: PortalRetryOptions): number | undefined {
+  const s = stateOf(keyOf(host, "upload"));
+  if (s.failureCountedAt <= began) {
+    s.failureCountedAt = ++events;
+    recordPortalTransient(host, "upload", options, began);
+  }
+  return portalCooldownRemaining(host, "upload") || undefined;
 }
 
 /**
